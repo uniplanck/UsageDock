@@ -324,6 +324,11 @@ struct AntigravityUsageAdapter: UsageProviderAdapter {
     let provider: ProviderID = .antigravity
     let account: UsageAccount
 
+    private static let loginRequired = UsageAdapterError.authenticationExpired(
+        "Antigravity login is required. Sign in to this account with agy, then retry."
+    )
+    private static let usageTimedOut = UsageAdapterError.invalidResponse("Antigravity CLI /usage timed out.")
+
     func fetchAccounts() async throws -> [UsageAccount] {
         let profileEnvironment = try Self.profileEnvironment(for: account)
         guard let executable = Self.executableURL(profileHomePath: profileEnvironment["HOME"]) else {
@@ -410,53 +415,150 @@ struct AntigravityUsageAdapter: UsageProviderAdapter {
         return ordered
     }
 
-    private static func fetchBuckets(executable: URL, environment: [String: String]) async throws -> [UsageBucket] {
+    static func browserBlockedEnvironment(_ environment: [String: String], directory: URL) -> [String: String] {
+        var environment = environment
+        let path = environment["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
+        environment["PATH"] = "\(directory.path):\(path)"
+        environment["BROWSER"] = directory.appendingPathComponent("open").path
+        return environment
+    }
+
+    static func installBrowserBlockers(in directory: URL) throws -> URL {
+        let marker = directory.appendingPathComponent("browser-open-blocked")
+        let markerPath = marker.path.replacingOccurrences(of: "'", with: "'\\''")
+        let script = """
+        #!/bin/sh
+        : > '\(markerPath)'
+        exit 1
+        """
+
+        for name in ["open", "xdg-open"] {
+            let executable = directory.appendingPathComponent(name)
+            try script.write(to: executable, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        }
+        return marker
+    }
+
+    static func fetchBuckets(
+        executable: URL,
+        environment: [String: String],
+        timeout: TimeInterval = 60
+    ) async throws -> [UsageBucket] {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<[UsageBucket], Error>) in
-            let process = Process()
-            let stdout = Pipe()
-            let stderr = Pipe()
-            process.executableURL = executable
-            process.arguments = ["-p", "/usage", "--print-timeout", "20s"]
-            process.standardOutput = stdout
-            process.standardError = stderr
-
-            process.environment = environment
-
-            process.terminationHandler = { process in
-                let outputData = stdout.fileHandleForReading.readDataToEndOfFile()
-                let errorData = stderr.fileHandleForReading.readDataToEndOfFile()
-                let output = String(data: outputData, encoding: .utf8) ?? ""
-                let errorText = String(data: errorData, encoding: .utf8) ?? ""
-
+            // One worker owns shutdown and cleanup and resumes the continuation once.
+            DispatchQueue.global(qos: .utility).async {
                 continuation.resume(with: Result {
-                    do {
-                        guard process.terminationStatus == 0 else {
-                            throw UsageAdapterError.invalidResponse("Antigravity CLI /usage failed (exit \(process.terminationStatus)).")
-                        }
-                        return try Self.parseUsage(text: output)
-                    } catch {
-                        let diagnostic = (output + "\n" + errorText).lowercased()
-                        let loginMarkers = [
-                            "authentication required", "sign in", "sign-in", "login", "not logged in",
-                            "unauthenticated", "not authenticated", "unauthorized", "invalid_grant",
-                            "no credentials", "credentials not found", "credentials expired",
-                            "expired token", "token expired", "token has expired"
-                        ]
-                        if loginMarkers.contains(where: { diagnostic.contains($0) }) {
-                            throw UsageAdapterError.authenticationExpired(
-                                "Antigravity login is required. Sign in to this account with agy, then retry."
-                            )
-                        }
-                        throw error
-                    }
+                    try Self.runUsage(executable: executable, environment: environment, timeout: timeout)
                 })
             }
+        }
+    }
 
-            do {
-                try process.run()
-            } catch {
-                continuation.resume(throwing: error)
+    private static func runUsage(
+        executable: URL,
+        environment: [String: String],
+        timeout: TimeInterval
+    ) throws -> [UsageBucket] {
+        let fileManager = FileManager.default
+        let directory = fileManager.temporaryDirectory.appendingPathComponent("UsageDock-agy-\(UUID())", isDirectory: true)
+        try fileManager.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? fileManager.removeItem(at: directory) }
+        let marker = try installBrowserBlockers(in: directory)
+
+        let process = Process()
+        let stdout = Pipe()
+        let stderr = Pipe()
+        let terminated = DispatchSemaphore(value: 0)
+        process.executableURL = executable
+        process.arguments = ["-p", "/usage", "--print-timeout", "20s"]
+        process.environment = browserBlockedEnvironment(environment, directory: directory)
+        process.standardOutput = stdout
+        process.standardError = stderr
+        process.terminationHandler = { _ in terminated.signal() }
+
+        // Drain both pipes in parallel with the child so verbose output cannot stall it.
+        let output = try CommandOutput(pipe: stdout)
+        defer { output.close() }
+        let diagnostics = try CommandOutput(pipe: stderr)
+        defer { diagnostics.close() }
+        try process.run()
+
+        let deadline = DispatchTime.now() + timeout
+        var didExit = false
+        while !fileManager.fileExists(atPath: marker.path) {
+            let pollUntil = min(deadline, .now() + .milliseconds(500))
+            if terminated.wait(timeout: pollUntil) == .success {
+                didExit = true
+                break
             }
+            if DispatchTime.now() >= deadline { break }
+        }
+
+        if !didExit, process.isRunning {
+            process.terminate()
+            if terminated.wait(timeout: .now() + 5) == .timedOut, process.isRunning {
+                kill(process.processIdentifier, SIGKILL)
+            }
+        }
+
+        if fileManager.fileExists(atPath: marker.path) { throw loginRequired }
+        guard didExit else { throw usageTimedOut }
+
+        let captured = Result {
+            (try output.text(until: deadline), try diagnostics.text(until: deadline))
+        }
+        if fileManager.fileExists(atPath: marker.path) { throw loginRequired }
+        let (outputText, errorText) = try captured.get()
+        do {
+            guard process.terminationStatus == 0 else {
+                throw UsageAdapterError.invalidResponse("Antigravity CLI /usage failed (exit \(process.terminationStatus)).")
+            }
+            return try parseUsage(text: outputText)
+        } catch {
+            let diagnostic = (outputText + "\n" + errorText).lowercased()
+            let loginMarkers = [
+                "authentication required", "sign in", "sign-in", "login", "not logged in",
+                "unauthenticated", "not authenticated", "unauthorized", "invalid_grant",
+                "no credentials", "credentials not found", "credentials expired",
+                "expired token", "token expired", "token has expired"
+            ]
+            if loginMarkers.contains(where: { diagnostic.contains($0) }) { throw loginRequired }
+            throw error
+        }
+    }
+
+    private final class CommandOutput: @unchecked Sendable {
+        private let queue = DispatchQueue(label: "UsageDock.agy-output", qos: .utility)
+        private let drained = DispatchSemaphore(value: 0)
+        private let channel: DispatchIO
+        private var bytes = Data()
+        private var readError: Int32 = 0
+
+        init(pipe: Pipe) throws {
+            let descriptor = fcntl(pipe.fileHandleForReading.fileDescriptor, F_DUPFD_CLOEXEC, 0)
+            guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            channel = DispatchIO(type: .stream, fileDescriptor: descriptor, queue: queue) { _ in
+                Darwin.close(descriptor)
+            }
+            channel.setLimit(lowWater: 1)
+            channel.read(offset: 0, length: Int.max, queue: queue) { [self] done, data, error in
+                if let data { bytes.append(contentsOf: data) }
+                if error != 0 { readError = error }
+                if done { drained.signal() }
+            }
+        }
+
+        func text(until deadline: DispatchTime) throws -> String {
+            guard drained.wait(timeout: deadline) == .success else { throw AntigravityUsageAdapter.usageTimedOut }
+            return try queue.sync {
+                guard readError == 0 else { throw POSIXError(POSIXErrorCode(rawValue: readError) ?? .EIO) }
+                return String(data: bytes, encoding: .utf8) ?? ""
+            }
+        }
+
+        func close() {
+            channel.close(flags: .stop)
         }
     }
 
