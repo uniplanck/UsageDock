@@ -5904,6 +5904,137 @@ final class AntigravitySecondAccountTests: XCTestCase {
     }
 }
 
+final class AntigravityBrowserBlockingTests: XCTestCase {
+    func testBrowserBlockedEnvironmentPrependsPathAndPreservesProfile() {
+        let directory = URL(fileURLWithPath: "/fixture/browser blockers", isDirectory: true)
+        let profile = [
+            "HOME": "/fixture/profile",
+            "ANTIGRAVITY_GEMINI_DIR": "/fixture/profile/cli",
+            "ANTIGRAVITY_APP_DATA_DIR": "/fixture/profile/app"
+        ]
+        let parent = profile.merging(["PATH": "/original/bin:/bin", "BROWSER": "/original/browser"]) { _, value in value }
+        let environment = AntigravityUsageAdapter.browserBlockedEnvironment(parent, directory: directory)
+
+        XCTAssertEqual(environment["PATH"], "\(directory.path):/original/bin:/bin")
+        XCTAssertEqual(environment["BROWSER"], directory.appendingPathComponent("open").path)
+        for (key, value) in profile {
+            XCTAssertEqual(environment[key], value)
+        }
+        let withoutPath = AntigravityUsageAdapter.browserBlockedEnvironment(profile, directory: directory)
+        XCTAssertEqual(withoutPath["PATH"], "\(directory.path):/usr/bin:/bin:/usr/sbin:/sbin")
+    }
+
+    func testBrowserBlockerScriptsCreateEmptyMarkerWithoutRecordingURL() throws {
+        let directory = try makeFixtureDirectory()
+        let fileManager = FileManager.default
+        let marker = try AntigravityUsageAdapter.installBrowserBlockers(in: directory)
+        let loginURL = "https://accounts.google.com/o/oauth2/auth?x=1"
+
+        for name in ["open", "xdg-open"] {
+            let process = Process()
+            let captured = Pipe()
+            process.executableURL = directory.appendingPathComponent(name)
+            process.arguments = [loginURL]
+            process.standardOutput = captured
+            process.standardError = captured
+            try process.run()
+            process.waitUntilExit()
+
+            XCTAssertNotEqual(process.terminationStatus, 0)
+            XCTAssertTrue(captured.fileHandleForReading.readDataToEndOfFile().isEmpty)
+            XCTAssertTrue(try Data(contentsOf: marker).isEmpty)
+            let files = try fileManager.contentsOfDirectory(atPath: directory.path)
+            XCTAssertEqual(Set(files), Set(["open", "xdg-open", marker.lastPathComponent]))
+            for file in files {
+                let data = try Data(contentsOf: directory.appendingPathComponent(file))
+                XCTAssertNil(data.range(of: Data(loginURL.utf8)))
+            }
+            try fileManager.removeItem(at: marker)
+        }
+    }
+
+    func testBrowserAttemptStopsRunningAntigravityAndRequiresSignIn() async throws {
+        let executable = try makeUsageFixture("""
+        open 'https://accounts.google.com/o/oauth2/auth?x=1'
+        exec /bin/sleep 30
+        """)
+        let started = ProcessInfo.processInfo.systemUptime
+        do {
+            _ = try await AntigravityUsageAdapter.fetchBuckets(
+                executable: executable, environment: ["PATH": executable.deletingLastPathComponent().path], timeout: 15
+            )
+            XCTFail("A blocked browser attempt must require sign-in")
+        } catch UsageAdapterError.authenticationExpired(let message) {
+            XCTAssertEqual(message, "Antigravity login is required. Sign in to this account with agy, then retry.")
+            XCTAssertEqual(UsageDockLanguage.japanese.localized(message),
+                           "Antigravity のサインインが必要です。設定から agy でサインインしてください。")
+        }
+        XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - started, 10)
+    }
+
+    func testBrowserMarkerTakesPrecedenceWhenAntigravityExitsImmediately() async throws {
+        let executable = try makeUsageFixture("""
+        xdg-open 'https://accounts.google.com/o/oauth2/auth?x=1'
+        exit 0
+        """)
+        do {
+            _ = try await AntigravityUsageAdapter.fetchBuckets(
+                executable: executable, environment: ["PATH": executable.deletingLastPathComponent().path], timeout: 5
+            )
+            XCTFail("A browser marker must require sign-in even after a successful exit")
+        } catch UsageAdapterError.authenticationExpired {
+        }
+    }
+
+    func testAntigravityUsageTimeoutKillsProcessThatIgnoresTerminate() async throws {
+        let executable = try makeUsageFixture("""
+        trap '' TERM
+        exec /bin/sleep 30
+        """)
+        let started = ProcessInfo.processInfo.systemUptime
+        do {
+            _ = try await AntigravityUsageAdapter.fetchBuckets(executable: executable, environment: [:], timeout: 1)
+            XCTFail("A stuck agy process must time out")
+        } catch UsageAdapterError.invalidResponse(let message) {
+            XCTAssertEqual(message, "Antigravity CLI /usage timed out.")
+        }
+        let elapsed = ProcessInfo.processInfo.systemUptime - started
+        XCTAssertGreaterThanOrEqual(elapsed, 5)
+        XCTAssertLessThan(elapsed, 12)
+    }
+
+    func testAntigravityDrainsBothPipesBeforeExit() async throws {
+        let executable = try makeUsageFixture("""
+        i=0
+        while [ "$i" -lt 4096 ]; do
+            printf '%s\\n' 'A long diagnostic line with no quota data in standard output.'
+            printf '%s\\n' 'A long diagnostic line with no quota data in standard error.' >&2
+            i=$((i + 1))
+        done
+        printf 'Gemini Models\\t5 hour\\t60%%\\t2026-11-29T10:00:00Z\\n'
+        """)
+        let buckets = try await AntigravityUsageAdapter.fetchBuckets(executable: executable, environment: [:], timeout: 10)
+
+        XCTAssertEqual(buckets.map(\.quotaID), ["antigravity-gemini-models-fiveHour"])
+        XCTAssertEqual(try XCTUnwrap(buckets.first?.percentUsed), 0.4, accuracy: 0.000001)
+    }
+
+    private func makeFixtureDirectory() throws -> URL {
+        let fileManager = FileManager.default
+        let directory = fileManager.temporaryDirectory.appendingPathComponent("Antigravity's browser fixtures \(UUID())", isDirectory: true)
+        try fileManager.createDirectory(at: directory, withIntermediateDirectories: false)
+        addTeardownBlock { try fileManager.removeItem(at: directory) }
+        return directory
+    }
+
+    private func makeUsageFixture(_ body: String) throws -> URL {
+        let executable = try makeFixtureDirectory().appendingPathComponent("agy")
+        try "#!/bin/sh\n\(body)\n".write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        return executable
+    }
+}
+
 @MainActor
 final class GrokSecondAccountTests: XCTestCase {
     private func makeDefaults() -> (UserDefaults, String) {
