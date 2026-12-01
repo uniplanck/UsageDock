@@ -1,6 +1,7 @@
 import Foundation
 import Security
 import SwiftUI
+import WebKit
 import XCTest
 @testable import UsageDock
 
@@ -6113,5 +6114,65 @@ final class GrokSecondAccountTests: XCTestCase {
         } catch {
             XCTFail("unexpected error: \(error)")
         }
+    }
+}
+
+final class GrokWebNavigationPolicyTests: XCTestCase {
+    private func decision(
+        _ string: String,
+        _ target: GrokWebNavigationPolicy.Target = .mainFrame
+    ) -> GrokWebNavigationPolicy.Decision {
+        GrokWebNavigationPolicy.backgroundDecision(for: URL(string: string), target: target)
+    }
+
+    func testBackgroundFetcherAllowsGrokHostsInMainFrame() {
+        XCTAssertEqual(decision("https://grok.com/?_s=usage"), .allow)
+        XCTAssertEqual(decision("https://www.grok.com/settings"), .allow)
+        XCTAssertEqual(decision("https://accounts.grok.com/sign-in"), .allow)
+        XCTAssertEqual(decision("http://grok.com/"), .allow)
+    }
+
+    func testBackgroundFetcherDropsOtherWebHostsAsSignedOut() {
+        XCTAssertEqual(decision("https://accounts.x.com/i/flow/login"), .cancelAsSignedOut)
+        XCTAssertEqual(decision("https://accounts.x.ai/sign-in"), .cancelAsSignedOut)
+        XCTAssertEqual(decision("http://example.com/"), .cancelAsSignedOut)
+        XCTAssertEqual(decision("https://notgrok.com/"), .cancelAsSignedOut)
+        XCTAssertEqual(decision("https://grok.com.evil.com/"), .cancelAsSignedOut)
+        XCTAssertEqual(decision("https://evilgrok.com/"), .cancelAsSignedOut)
+    }
+
+    func testBackgroundFetcherCancelsNonWebSchemesAndMissingURLs() {
+        for target in [GrokWebNavigationPolicy.Target.mainFrame, .subframe, .newWindow] {
+            XCTAssertEqual(decision("mailto:support@grok.com", target), .cancel)
+            XCTAssertEqual(decision("tel:+15555550100", target), .cancel)
+            XCTAssertEqual(decision("file:///Applications/Safari.app", target), .cancel)
+            XCTAssertEqual(decision("grok://open", target), .cancel)
+            XCTAssertEqual(decision("x-apple.systempreferences:com.apple.preference", target), .cancel)
+            XCTAssertEqual(GrokWebNavigationPolicy.backgroundDecision(for: nil, target: target), .cancel)
+        }
+        XCTAssertEqual(decision("about:blank"), .cancel)
+    }
+
+    func testBackgroundFetcherNeverOpensNewWindows() {
+        XCTAssertEqual(decision("https://grok.com/", .newWindow), .cancel)
+        XCTAssertEqual(decision("https://accounts.x.com/", .newWindow), .cancel)
+        XCTAssertNil(GrokWebNavigationPolicy.newWindowWebView())
+    }
+
+    func testEmbeddedFramesStayInPageButDropExternalSchemes() {
+        XCTAssertEqual(decision("https://challenges.cloudflare.com/turnstile", .subframe), .allow)
+        XCTAssertEqual(decision("about:blank", .subframe), .allow)
+        XCTAssertEqual(decision("data:text/html,hi", .subframe), .allow)
+        XCTAssertEqual(decision("myapp://callback", .subframe), .cancel)
+    }
+
+    func testGrokHostRuleMatchesExistingSuffixCheck() {
+        XCTAssertTrue(GrokWebNavigationPolicy.isGrokHost("grok.com"))
+        XCTAssertTrue(GrokWebNavigationPolicy.isGrokHost("www.grok.com"))
+        XCTAssertTrue(GrokWebNavigationPolicy.isGrokHost("GROK.com"))
+        XCTAssertFalse(GrokWebNavigationPolicy.isGrokHost("notgrok.com"))
+        XCTAssertFalse(GrokWebNavigationPolicy.isGrokHost("grok.com.evil.com"))
+        XCTAssertFalse(GrokWebNavigationPolicy.isGrokHost(""))
+        XCTAssertFalse(GrokWebNavigationPolicy.isGrokHost(nil))
     }
 }
