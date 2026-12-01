@@ -30,8 +30,6 @@ final class UsageStore: ObservableObject {
     private static let languageKey = "UsageDock.language.v1"
     private static let resetTimeModeKey = "UsageDock.resetTimeMode.v1"
     private static let hideMinutesWhenDaysKey = "UsageDock.hideMinutesWhenDays.v1"
-    private static let autoOpenClaudeLoginKey = "UsageDock.autoOpenClaudeLogin.v1"
-    private static let claudeLoginPromptTimesKey = "UsageDock.claudeLoginPromptTimes.v1"
     private static let railBackgroundOpacityKey = "UsageDock.railBackgroundOpacity.v1"
     private static let railBackplateEnabledKey = "UsageDock.railBackplateEnabled.v1"
     private static let railAutoContrastKey = "UsageDock.railAutoContrast.v1"
@@ -150,7 +148,6 @@ final class UsageStore: ObservableObject {
     @Published var appLanguage: UsageDockLanguage { didSet { defaults.set(appLanguage.rawValue, forKey: Self.languageKey) } }
     @Published var resetTimeDisplayMode: ResetTimeDisplayMode { didSet { defaults.set(resetTimeDisplayMode.rawValue, forKey: Self.resetTimeModeKey) } }
     @Published var hideMinutesWhenDays: Bool { didSet { defaults.set(hideMinutesWhenDays, forKey: Self.hideMinutesWhenDaysKey) } }
-    @Published var autoOpenClaudeLogin: Bool { didSet { defaults.set(autoOpenClaudeLogin, forKey: Self.autoOpenClaudeLoginKey) } }
     @Published var railBackgroundOpacity: Double {
         didSet {
             let clamped = min(max(railBackgroundOpacity, 0), 1)
@@ -500,7 +497,6 @@ final class UsageStore: ObservableObject {
         appLanguage = UsageDockLanguage(rawValue: defaults.string(forKey: Self.languageKey) ?? "system") ?? .system
         resetTimeDisplayMode = ResetTimeDisplayMode(rawValue: defaults.string(forKey: Self.resetTimeModeKey) ?? "both") ?? .both
         hideMinutesWhenDays = defaults.object(forKey: Self.hideMinutesWhenDaysKey) == nil ? true : defaults.bool(forKey: Self.hideMinutesWhenDaysKey)
-        autoOpenClaudeLogin = defaults.object(forKey: Self.autoOpenClaudeLoginKey) == nil ? true : defaults.bool(forKey: Self.autoOpenClaudeLoginKey)
         railBackgroundOpacity = defaults.object(forKey: Self.railBackgroundOpacityKey) == nil ? 0.95 : min(max(defaults.double(forKey: Self.railBackgroundOpacityKey), 0), 1)
         railBackplateEnabled = defaults.object(forKey: Self.railBackplateEnabledKey) == nil ? true : defaults.bool(forKey: Self.railBackplateEnabledKey)
         railAutoContrast = defaults.object(forKey: Self.railAutoContrastKey) == nil ? true : defaults.bool(forKey: Self.railAutoContrastKey)
@@ -1169,18 +1165,6 @@ final class UsageStore: ObservableObject {
         }
     }
 
-    private func autoOpenClaudeLoginIfNeeded(for account: UsageAccount) {
-        guard autoOpenClaudeLogin else { return }
-        var times = defaults.dictionary(forKey: Self.claudeLoginPromptTimesKey) as? [String: Double] ?? [:]
-        let key = account.id.uuidString
-        let date = now().timeIntervalSince1970
-        if let last = times[key], date - last < 3_600 { return }
-        // Persist before opening to avoid a loop if Automation permission is denied.
-        times[key] = date
-        defaults.set(times, forKey: Self.claudeLoginPromptTimesKey)
-        _ = openClaudeLogin(for: account)
-    }
-
     func moveProvider(_ provider: ProviderID, direction: Int) {
         guard direction != 0, let index = providerOrder.firstIndex(of: provider) else { return }
         let destination = index + (direction < 0 ? -1 : 1)
@@ -1720,9 +1704,9 @@ final class UsageStore: ObservableObject {
                     claudeKeychainWarningIDs.insert(accountID)
                     keychainWarningNotifier.warn()
                 }
-                if recordRefreshFailure(error, for: accountID), account.provider == .claude {
-                    autoOpenClaudeLoginIfNeeded(for: account)
-                }
+                // Refresh never starts a login: `claude auth login` opens a browser.
+                // The account shows the in-app sign-in state; only a click opens Terminal.
+                recordRefreshFailure(error, for: accountID)
                 if account.source == .cloudSnapshot || claudeKeychainWarningIDs.contains(accountID) {
                     accountRefreshStates[accountID] = .failed(error.localizedDescription)
                 }
