@@ -1,6 +1,7 @@
 import Foundation
 import Security
 import SwiftUI
+import WebKit
 import XCTest
 @testable import UsageDock
 
@@ -39,7 +40,6 @@ final class UsageStoreRefreshPolicyTests: XCTestCase {
 
         init(providers: [ProviderID] = [.claude]) {
             defaults = UserDefaults(suiteName: suite)!
-            defaults.set(false, forKey: "UsageDock.autoOpenClaudeLogin.v1")
             store.accounts = providers.map { provider in
                 UsageAccount(provider: provider, name: provider.displayName, source: .profile, buckets: [
                     UsageBucket(quotaID: "weekly", label: "1w", kind: .weekly, percentUsed: 0.4,
@@ -999,10 +999,12 @@ private final class RecordingClaudeLoginOpener: ClaudeLoginOpening {
 
 @MainActor
 final class ClaudeAutoLoginTests: XCTestCase {
-    func testTransitionOpensOncePerHourAndPollsUntilRecovery() async throws {
+    func testBackgroundRefreshNeverOpensLoginAndPollsUntilRecovery() async throws {
         let suite = "UsageDockTests.AutoLogin.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
+        // A preference saved by an older build must not bring the automatic login back.
+        defaults.set(true, forKey: "UsageDock.autoOpenClaudeLogin.v1")
         var date = Date(timeIntervalSince1970: 1_000_000)
         var shouldFail = true
         var fetches = 0
@@ -1018,9 +1020,10 @@ final class ClaudeAutoLoginTests: XCTestCase {
                                    ])
         store.accounts = [account]
         let target = RailDisplayTarget.account(id: account.id, provider: .claude)
-        XCTAssertTrue(store.autoOpenClaudeLogin)
         await store.refreshProvider(.claude)
-        XCTAssertEqual(opener.directories.map(\.path), ["/tmp/profile"])
+        XCTAssertTrue(opener.directories.isEmpty)
+        XCTAssertTrue(store.accountRefreshState(for: account.id).requiresSignIn)
+        XCTAssertTrue(store.isClaudeAuthenticationFailed(store.accounts[0]))
         XCTAssertNil(store.railDisplayPercent(for: target, source: .automatic, now: date))
         date += 29
         await store.refreshProvider(.claude)
@@ -1028,55 +1031,35 @@ final class ClaudeAutoLoginTests: XCTestCase {
         date += 1
         await store.refreshProvider(.claude)
         XCTAssertEqual(fetches, 2)
-        XCTAssertEqual(opener.directories.count, 1)
+        XCTAssertTrue(opener.directories.isEmpty)
         shouldFail = false
         date += 30
         await store.refreshProvider(.claude)
         XCTAssertEqual(store.railDisplayPercent(for: target, source: .automatic, now: date), 1)
         shouldFail = true
-        date += 300
+        date += 3_600
         await store.refreshProvider(.claude)
-        XCTAssertEqual(opener.directories.count, 1)
-        shouldFail = false
-        date += 30
-        await store.refreshProvider(.claude)
-        shouldFail = true
-        date += 3_210
-        await store.refreshProvider(.claude)
-        XCTAssertEqual(opener.directories.count, 2)
+        XCTAssertEqual(fetches, 4)
+        XCTAssertTrue(store.accountRefreshState(for: account.id).requiresSignIn)
+        XCTAssertTrue(opener.directories.isEmpty)
     }
 
-    func testToggleOffPersistsAndFailureNeverOpensTerminal() async {
-        let suite = "UsageDockTests.AutoLoginDisabled.\(UUID().uuidString)"
+    func testExplicitClickStillOpensLoginAfterBackgroundFailure() async {
+        let suite = "UsageDockTests.AutoLoginClick.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
         let opener = RecordingClaudeLoginOpener()
         let store = UsageStore(defaults: defaults, claudeLoginOpener: opener, usageFetcher: { _ in
-            throw UsageAdapterError.credentialsUnavailable("fixture")
+            throw UsageAdapterError.authenticationExpired("fixture")
         })
-        XCTAssertTrue(store.autoOpenClaudeLogin)
-        store.autoOpenClaudeLogin = false
-        store.accounts = [UsageAccount(provider: .claude, name: "Default", source: .currentSession, buckets: [])]
+        let account = UsageAccount(provider: .claude, name: "Profile", source: .profile,
+                                   credentialPath: "/tmp/profile/.credentials.json", buckets: [])
+        store.accounts = [account]
         await store.refreshProvider(.claude)
         XCTAssertTrue(opener.directories.isEmpty)
-        XCTAssertTrue(store.accountRefreshState(for: store.accounts[0].id).requiresSignIn)
-        XCTAssertFalse(UsageStore(defaults: defaults, claudeLoginOpener: opener).autoOpenClaudeLogin)
-    }
-
-    func testPromptThrottlePersistsAcrossStoreRestart() async {
-        let suite = "UsageDockTests.AutoLoginRestart.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
-        defer { defaults.removePersistentDomain(forName: suite) }
-        var date = Date(timeIntervalSince1970: 1_000_000)
-        let opener = RecordingClaudeLoginOpener()
-        let failing: (UsageAccount) async throws -> UsageAccount = { _ in throw UsageAdapterError.authenticationExpired("fixture") }
-        let first = UsageStore(defaults: defaults, claudeLoginOpener: opener, now: { date }, usageFetcher: failing)
-        first.accounts = [UsageAccount(provider: .claude, name: "Default", source: .currentSession, buckets: [])]
-        await first.refreshProvider(.claude)
-        date += 1_800
-        let restarted = UsageStore(defaults: defaults, claudeLoginOpener: opener, now: { date }, usageFetcher: failing)
-        await restarted.refreshProvider(.claude)
-        XCTAssertEqual(opener.directories.count, 1)
+        let opened = await store.openTarget(for: .account(id: account.id, provider: .claude))
+        XCTAssertTrue(opened)
+        XCTAssertEqual(opener.directories.map(\.path), ["/tmp/profile"])
     }
 
     func testProfileWithoutDirectoryFailsBeforeUsingDefaultCredentials() async {
@@ -1085,7 +1068,6 @@ final class ClaudeAutoLoginTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: suite) }
         let opener = RecordingClaudeLoginOpener()
         let store = UsageStore(defaults: defaults, claudeLoginOpener: opener)
-        store.autoOpenClaudeLogin = false
         let account = UsageAccount(provider: .claude, name: "Profile", source: .profile, buckets: [])
         store.accounts = [account]
         await store.refreshProvider(.claude)
@@ -6132,5 +6114,65 @@ final class GrokSecondAccountTests: XCTestCase {
         } catch {
             XCTFail("unexpected error: \(error)")
         }
+    }
+}
+
+final class GrokWebNavigationPolicyTests: XCTestCase {
+    private func decision(
+        _ string: String,
+        _ target: GrokWebNavigationPolicy.Target = .mainFrame
+    ) -> GrokWebNavigationPolicy.Decision {
+        GrokWebNavigationPolicy.backgroundDecision(for: URL(string: string), target: target)
+    }
+
+    func testBackgroundFetcherAllowsGrokHostsInMainFrame() {
+        XCTAssertEqual(decision("https://grok.com/?_s=usage"), .allow)
+        XCTAssertEqual(decision("https://www.grok.com/settings"), .allow)
+        XCTAssertEqual(decision("https://accounts.grok.com/sign-in"), .allow)
+        XCTAssertEqual(decision("http://grok.com/"), .allow)
+    }
+
+    func testBackgroundFetcherDropsOtherWebHostsAsSignedOut() {
+        XCTAssertEqual(decision("https://accounts.x.com/i/flow/login"), .cancelAsSignedOut)
+        XCTAssertEqual(decision("https://accounts.x.ai/sign-in"), .cancelAsSignedOut)
+        XCTAssertEqual(decision("http://example.com/"), .cancelAsSignedOut)
+        XCTAssertEqual(decision("https://notgrok.com/"), .cancelAsSignedOut)
+        XCTAssertEqual(decision("https://grok.com.evil.com/"), .cancelAsSignedOut)
+        XCTAssertEqual(decision("https://evilgrok.com/"), .cancelAsSignedOut)
+    }
+
+    func testBackgroundFetcherCancelsNonWebSchemesAndMissingURLs() {
+        for target in [GrokWebNavigationPolicy.Target.mainFrame, .subframe, .newWindow] {
+            XCTAssertEqual(decision("mailto:support@grok.com", target), .cancel)
+            XCTAssertEqual(decision("tel:+15555550100", target), .cancel)
+            XCTAssertEqual(decision("file:///Applications/Safari.app", target), .cancel)
+            XCTAssertEqual(decision("grok://open", target), .cancel)
+            XCTAssertEqual(decision("x-apple.systempreferences:com.apple.preference", target), .cancel)
+            XCTAssertEqual(GrokWebNavigationPolicy.backgroundDecision(for: nil, target: target), .cancel)
+        }
+        XCTAssertEqual(decision("about:blank"), .cancel)
+    }
+
+    func testBackgroundFetcherNeverOpensNewWindows() {
+        XCTAssertEqual(decision("https://grok.com/", .newWindow), .cancel)
+        XCTAssertEqual(decision("https://accounts.x.com/", .newWindow), .cancel)
+        XCTAssertNil(GrokWebNavigationPolicy.newWindowWebView())
+    }
+
+    func testEmbeddedFramesStayInPageButDropExternalSchemes() {
+        XCTAssertEqual(decision("https://challenges.cloudflare.com/turnstile", .subframe), .allow)
+        XCTAssertEqual(decision("about:blank", .subframe), .allow)
+        XCTAssertEqual(decision("data:text/html,hi", .subframe), .allow)
+        XCTAssertEqual(decision("myapp://callback", .subframe), .cancel)
+    }
+
+    func testGrokHostRuleMatchesExistingSuffixCheck() {
+        XCTAssertTrue(GrokWebNavigationPolicy.isGrokHost("grok.com"))
+        XCTAssertTrue(GrokWebNavigationPolicy.isGrokHost("www.grok.com"))
+        XCTAssertTrue(GrokWebNavigationPolicy.isGrokHost("GROK.com"))
+        XCTAssertFalse(GrokWebNavigationPolicy.isGrokHost("notgrok.com"))
+        XCTAssertFalse(GrokWebNavigationPolicy.isGrokHost("grok.com.evil.com"))
+        XCTAssertFalse(GrokWebNavigationPolicy.isGrokHost(""))
+        XCTAssertFalse(GrokWebNavigationPolicy.isGrokHost(nil))
     }
 }

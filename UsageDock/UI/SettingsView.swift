@@ -349,9 +349,6 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: 18) {
             displayAccountSelectionSection
 
-            Toggle("Automatically open Terminal login when authentication expires", isOn: $usageStore.autoOpenClaudeLogin)
-                .toggleStyle(.switch)
-
             ForEach(usageStore.providerOrder) { provider in
                 ProviderSettingsSection(provider: provider, usageStore: usageStore)
             }
