@@ -323,11 +323,24 @@ struct CodexUsageAdapter: UsageProviderAdapter {
 struct AntigravityUsageAdapter: UsageProviderAdapter {
     let provider: ProviderID = .antigravity
     let account: UsageAccount
+    /// Checks that Google's OAuth host resolves before agy is started. Replaceable in tests.
+    var networkProbe: () async -> Bool = { await AntigravityUsageAdapter.defaultNetworkProbe() }
 
     private static let loginRequired = UsageAdapterError.authenticationExpired(
         "Antigravity login is required. Sign in to this account with agy, then retry."
     )
     private static let usageTimedOut = UsageAdapterError.invalidResponse("Antigravity CLI /usage timed out.")
+    private static let networkUnavailable = UsageAdapterError.invalidResponse("Antigravity: network is unavailable. Will retry.")
+    private static let signInUnconfirmed = UsageAdapterError.invalidResponse(
+        "Antigravity: sign-in check failed. Retrying before asking you to sign in."
+    )
+    private static let eligibilityMessage =
+        "Antigravity: Google is asking to verify this account (eligibility check failed). Verify it in your browser, or retry later."
+    private static let currentSessionKey = "currentSession"
+    private static let runQueue = RunQueue()
+
+    /// agy tried to open a browser (interactive OAuth). Mapped to `loginRequired` by `fetchBuckets`.
+    private struct BrowserLoginAttempted: Error {}
 
     func fetchAccounts() async throws -> [UsageAccount] {
         let profileEnvironment = try Self.profileEnvironment(for: account)
@@ -336,8 +349,168 @@ struct AntigravityUsageAdapter: UsageProviderAdapter {
         }
         let environment = ProcessInfo.processInfo.environment.merging(profileEnvironment) { _, profile in profile }
         var fetched = account
-        fetched.buckets = try await Self.fetchBuckets(executable: executable, environment: environment)
+        fetched.buckets = try await Self.fetchBucketsGuarded(
+            executable: executable,
+            environment: environment,
+            key: profileEnvironment["HOME"] ?? Self.currentSessionKey,
+            networkProbe: networkProbe
+        )
         return [fetched]
+    }
+
+    /// Runs `/usage` without mistaking a network or keychain hiccup for an expired login.
+    /// Runs for one `key` never overlap. A browser attempt is retried once after the network
+    /// is confirmed, and sign-in is only required after `confirmations` consecutive failures.
+    static func fetchBucketsGuarded(
+        executable: URL,
+        environment: [String: String],
+        key: String,
+        timeout: TimeInterval = 60,
+        networkProbe: @escaping () async -> Bool = { await AntigravityUsageAdapter.defaultNetworkProbe() },
+        retryDelay: TimeInterval = 5,
+        confirmations: Int = 3,
+        tracker: SignInFailureTracker = .shared
+    ) async throws -> [UsageBucket] {
+        await runQueue.acquire(key)
+        do {
+            let buckets = try await guardedAttempt(
+                executable: executable, environment: environment, key: key, timeout: timeout,
+                networkProbe: networkProbe, retryDelay: retryDelay, confirmations: confirmations, tracker: tracker
+            )
+            await runQueue.release(key)
+            return buckets
+        } catch {
+            await runQueue.release(key)
+            throw error
+        }
+    }
+
+    private static func guardedAttempt(
+        executable: URL,
+        environment: [String: String],
+        key: String,
+        timeout: TimeInterval,
+        networkProbe: () async -> Bool,
+        retryDelay: TimeInterval,
+        confirmations: Int,
+        tracker: SignInFailureTracker
+    ) async throws -> [UsageBucket] {
+        guard await networkProbe() else { throw networkUnavailable }
+        do {
+            return try await runTracked(executable: executable, environment: environment, key: key, timeout: timeout, tracker: tracker)
+        } catch is BrowserLoginAttempted {
+            // Usually a token refresh that failed on DNS or a slow keychain; check once more.
+        }
+
+        if retryDelay > 0 {
+            try await Task.sleep(nanoseconds: UInt64(retryDelay * 1_000_000_000))
+        }
+        guard await networkProbe() else { throw networkUnavailable }
+        do {
+            return try await runTracked(executable: executable, environment: environment, key: key, timeout: timeout, tracker: tracker)
+        } catch is BrowserLoginAttempted {
+            if tracker.recordFailure(for: key) >= max(confirmations, 1) { throw loginRequired }
+            throw signInUnconfirmed
+        }
+    }
+
+    /// Resets the consecutive sign-in failure count whenever agy proves the token still works.
+    private static func runTracked(
+        executable: URL,
+        environment: [String: String],
+        key: String,
+        timeout: TimeInterval,
+        tracker: SignInFailureTracker
+    ) async throws -> [UsageBucket] {
+        do {
+            let buckets = try await runDetached(executable: executable, environment: environment, timeout: timeout)
+            tracker.reset(for: key)
+            return buckets
+        } catch UsageAdapterError.invalidResponse(let message) where message == eligibilityMessage {
+            tracker.reset(for: key)
+            throw UsageAdapterError.invalidResponse(message)
+        }
+    }
+
+    static func defaultNetworkProbe() async -> Bool {
+        await waitForHost("oauth2.googleapis.com", attempts: 8, interval: 1)
+    }
+
+    /// Resolves `host` up to `attempts` times, `interval` seconds apart.
+    static func waitForHost(_ host: String, attempts: Int, interval: TimeInterval) async -> Bool {
+        for attempt in 0..<max(attempts, 1) {
+            if attempt > 0 {
+                guard (try? await Task.sleep(nanoseconds: UInt64(max(interval, 0) * 1_000_000_000))) != nil else { return false }
+            }
+            let resolved = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                DispatchQueue.global(qos: .utility).async {
+                    continuation.resume(returning: Self.hostResolves(host))
+                }
+            }
+            if resolved { return true }
+        }
+        return false
+    }
+
+    private static func hostResolves(_ host: String) -> Bool {
+        var hints = addrinfo()
+        hints.ai_socktype = SOCK_STREAM
+        var result: UnsafeMutablePointer<addrinfo>?
+        let status = getaddrinfo(host, "443", &hints, &result)
+        if let result { freeaddrinfo(result) }
+        return status == 0
+    }
+
+    /// Consecutive browser-login attempts per profile key.
+    final class SignInFailureTracker: @unchecked Sendable {
+        static let shared = SignInFailureTracker()
+        private let lock = NSLock()
+        private var counts: [String: Int] = [:]
+
+        init() {}
+
+        func count(for key: String) -> Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return counts[key, default: 0]
+        }
+
+        @discardableResult
+        func recordFailure(for key: String) -> Int {
+            lock.lock()
+            defer { lock.unlock() }
+            counts[key, default: 0] += 1
+            return counts[key, default: 0]
+        }
+
+        func reset(for key: String) {
+            lock.lock()
+            defer { lock.unlock() }
+            counts[key] = nil
+        }
+    }
+
+    /// FIFO lock per key; ownership passes directly to the next waiter.
+    private actor RunQueue {
+        private var busy: Set<String> = []
+        private var waiters: [String: [CheckedContinuation<Void, Never>]] = [:]
+
+        func acquire(_ key: String) async {
+            if busy.insert(key).inserted { return }
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                waiters[key, default: []].append(continuation)
+            }
+        }
+
+        func release(_ key: String) {
+            guard var queue = waiters[key], !queue.isEmpty else {
+                busy.remove(key)
+                return
+            }
+            let next = queue.removeFirst()
+            waiters[key] = queue.isEmpty ? nil : queue
+            next.resume()
+        }
     }
 
     static func profileEnvironment(for account: UsageAccount) throws -> [String: String] {
@@ -445,6 +618,18 @@ struct AntigravityUsageAdapter: UsageProviderAdapter {
         environment: [String: String],
         timeout: TimeInterval = 60
     ) async throws -> [UsageBucket] {
+        do {
+            return try await runDetached(executable: executable, environment: environment, timeout: timeout)
+        } catch is BrowserLoginAttempted {
+            throw loginRequired
+        }
+    }
+
+    private static func runDetached(
+        executable: URL,
+        environment: [String: String],
+        timeout: TimeInterval
+    ) async throws -> [UsageBucket] {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<[UsageBucket], Error>) in
             // One worker owns shutdown and cleanup and resumes the continuation once.
             DispatchQueue.global(qos: .utility).async {
@@ -502,13 +687,13 @@ struct AntigravityUsageAdapter: UsageProviderAdapter {
             }
         }
 
-        if fileManager.fileExists(atPath: marker.path) { throw loginRequired }
+        if fileManager.fileExists(atPath: marker.path) { throw BrowserLoginAttempted() }
         guard didExit else { throw usageTimedOut }
 
         let captured = Result {
             (try output.text(until: deadline), try diagnostics.text(until: deadline))
         }
-        if fileManager.fileExists(atPath: marker.path) { throw loginRequired }
+        if fileManager.fileExists(atPath: marker.path) { throw BrowserLoginAttempted() }
         let (outputText, errorText) = try captured.get()
         do {
             guard process.terminationStatus == 0 else {
@@ -517,6 +702,11 @@ struct AntigravityUsageAdapter: UsageProviderAdapter {
             return try parseUsage(text: outputText)
         } catch {
             let diagnostic = (outputText + "\n" + errorText).lowercased()
+            // Google's account verification gate, not an expired token. Never surface its text or URL.
+            let eligibilityMarkers = ["not eligible for antigravity", "eligibility check failed", "verify your account"]
+            if eligibilityMarkers.contains(where: { diagnostic.contains($0) }) {
+                throw UsageAdapterError.invalidResponse(eligibilityMessage)
+            }
             let loginMarkers = [
                 "authentication required", "sign in", "sign-in", "login", "not logged in",
                 "unauthenticated", "not authenticated", "unauthorized", "invalid_grant",

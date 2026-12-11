@@ -160,6 +160,9 @@
 "1w Code" = "1週間 コード";
 "7d Code" = "7日間 コード";
 "Antigravity login is required. Sign in to this account with agy, then retry." = "Antigravity のサインインが必要です。設定から agy でサインインしてください。";
+"Antigravity: network is unavailable. Will retry." = "Antigravity: ネットワークに接続できません。あとで再試行します。";
+"Antigravity: sign-in check failed. Retrying before asking you to sign in." = "Antigravity: サインインの確認に失敗しました。サインインを求める前に再試行します。";
+"Antigravity: Google is asking to verify this account (eligibility check failed). Verify it in your browser, or retry later." = "Antigravity: Google がこのアカウントの確認を求めています（利用資格の確認に失敗）。ブラウザで確認するか、しばらくしてから再試行してください。";
 "Kimi total usage is unavailable. Open Kimi and sign in to the same account. Showing Code quotas only." = "Kimiの合計使用量を取得できません。Kimiアプリで同じアカウントにログインしてください。コードの使用量のみ表示しています。";
 "Kimi Code quotas could not be refreshed. Showing total usage only." = "Kimiコードの使用量を更新できません。合計使用量のみ表示しています。";
 "Refresh failed – sign in again" = "更新失敗・再ログインが必要";
