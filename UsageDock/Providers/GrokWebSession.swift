@@ -113,8 +113,70 @@ final class GrokWebLoginPresenter: NSObject, WKNavigationDelegate, NSWindowDeleg
     }
 }
 
+/// Navigation rules for the off-screen `GrokWebPageFetcher` only. The visible
+/// `GrokWebLoginPresenter` does not use this: sign-in must be able to leave
+/// grok.com (accounts.x.com and similar) inside the same window.
+///
+/// Why the fetcher needs explicit rules: when a `WKNavigationDelegate` does not
+/// implement `decidePolicyFor navigationAction`, WebKit on macOS hands any URL
+/// that `NSURLConnection` cannot load (mailto:, tel:, custom app schemes) to
+/// `NSWorkspace.open`, and an allowed cross-host main-frame navigation can be
+/// offered to another app as an app link. A background refresh must never open
+/// another app or the default browser, so the fetcher answers every navigation
+/// with this policy and never creates new windows.
+enum GrokWebNavigationPolicy {
+    enum Decision: Equatable {
+        /// Load it inside the off-screen web view.
+        case allow
+        /// Drop it. Nothing is handed to another app or browser.
+        case cancel
+        /// Drop it. The page tried to leave grok.com for another web host,
+        /// which means sign-in is required; report that instead of following.
+        case cancelAsSignedOut
+    }
+
+    enum Target: Equatable {
+        case mainFrame
+        case subframe
+        /// `target=_blank`, `window.open`, and other requests with no target
+        /// frame in this web view.
+        case newWindow
+    }
+
+    /// Same rule the fetcher already uses for the final page URL.
+    static func isGrokHost(_ host: String?) -> Bool {
+        guard let host = host?.lowercased(), !host.isEmpty else { return false }
+        return host == "grok.com" || host.hasSuffix(".grok.com")
+    }
+
+    static func backgroundDecision(for url: URL?, target: Target) -> Decision {
+        let scheme = url?.scheme?.lowercased() ?? ""
+        switch target {
+        case .newWindow:
+            // The background fetcher never opens a new window, not even for
+            // grok.com; `newWindowWebView` always returns nil as well.
+            return .cancel
+        case .mainFrame:
+            guard scheme == "https" || scheme == "http" else { return .cancel }
+            return isGrokHost(url?.host) ? .allow : .cancelAsSignedOut
+        case .subframe:
+            // Embedded frames load inside the page and are never handed to
+            // NSWorkspace or app links for these schemes. Anything else
+            // (mailto:, tel:, file:, custom schemes) is dropped.
+            let inPageSchemes: Set<String> = ["https", "http", "about", "data", "blob"]
+            return inPageSchemes.contains(scheme) ? .allow : .cancel
+        }
+    }
+
+    /// Background refresh discards every new-window request instead of
+    /// creating a web view or opening a browser. Always nil.
+    static func newWindowWebView() -> WKWebView? {
+        nil
+    }
+}
+
 @MainActor
-private final class GrokWebPageFetcher: NSObject, WKNavigationDelegate {
+private final class GrokWebPageFetcher: NSObject, WKNavigationDelegate, WKUIDelegate {
     private let sessionID: UUID
     private var webView: WKWebView?
     private var window: NSWindow?
@@ -131,6 +193,7 @@ private final class GrokWebPageFetcher: NSObject, WKNavigationDelegate {
         configuration.websiteDataStore = WKWebsiteDataStore(forIdentifier: sessionID)
         let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 1100, height: 800), configuration: configuration)
         webView.navigationDelegate = self
+        webView.uiDelegate = self
         self.webView = webView
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1100, height: 800),
@@ -144,6 +207,7 @@ private final class GrokWebPageFetcher: NSObject, WKNavigationDelegate {
         self.window = window
         defer {
             self.webView?.navigationDelegate = nil
+            self.webView?.uiDelegate = nil
             self.webView = nil
             self.window?.close()
             self.window = nil
@@ -214,6 +278,41 @@ private final class GrokWebPageFetcher: NSObject, WKNavigationDelegate {
             }
             webView.load(URLRequest(url: GrokWebCredits.usagePage))
         }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction
+    ) async -> WKNavigationActionPolicy {
+        let target: GrokWebNavigationPolicy.Target
+        if let frame = navigationAction.targetFrame {
+            target = frame.isMainFrame ? .mainFrame : .subframe
+        } else {
+            target = .newWindow
+        }
+        let url = navigationAction.request.url
+        switch GrokWebNavigationPolicy.backgroundDecision(for: url, target: target) {
+        case .allow:
+            return .allow
+        case .cancel:
+            return .cancel
+        case .cancelAsSignedOut:
+            // Keep the existing "sign in again" result: hand the blocked URL
+            // to `fetch()`, whose host check reports needs-login.
+            if let url {
+                resume(returning: url)
+            }
+            return .cancel
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        GrokWebNavigationPolicy.newWindowWebView()
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
