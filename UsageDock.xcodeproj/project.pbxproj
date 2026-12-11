@@ -35,6 +35,8 @@
 		A1F17D770000000000000001 /* UsageDockLanguage.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1F17D770000000000000002 /* UsageDockLanguage.swift */; };
 		A1F17D770000000000000003 /* Localizable.strings in Resources */ = {isa = PBXBuildFile; fileRef = A1F17D770000000000000005 /* Localizable.strings */; };
 		6043A2A82ADC529F97BC86F2 /* ProviderOpenTarget.swift in Sources */ = {isa = PBXBuildFile; fileRef = 208068B450CFEC9A46BE1DDB /* ProviderOpenTarget.swift */; };
+		AD10C1000000000000000003 /* TerminalLoginWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD10C1000000000000000001 /* TerminalLoginWindow.swift */; };
+		AD10C1000000000000000004 /* TerminalLoginWindowTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD10C1000000000000000002 /* TerminalLoginWindowTests.swift */; };
 		27D52300543D0C7C6987B139 /* ProviderOpenTargetSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20127AD7886CDD597D9B4D5E /* ProviderOpenTargetSettings.swift */; };
 		B82FE277B084AE83B84EA3E1 /* ProviderOpenTargetTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 45987E59A5D44BD7D0841930 /* ProviderOpenTargetTests.swift */; };
 /* End PBXBuildFile section */
@@ -80,6 +82,8 @@
 		A1F17D770000000000000002 /* UsageDockLanguage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UsageDockLanguage.swift; sourceTree = "<group>"; };
 		A1F17D770000000000000004 /* ja */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = ja; path = ja.lproj/Localizable.strings; sourceTree = "<group>"; };
 		208068B450CFEC9A46BE1DDB /* ProviderOpenTarget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProviderOpenTarget.swift; sourceTree = "<group>"; };
+		AD10C1000000000000000001 /* TerminalLoginWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalLoginWindow.swift; sourceTree = "<group>"; };
+		AD10C1000000000000000002 /* TerminalLoginWindowTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalLoginWindowTests.swift; sourceTree = "<group>"; };
 		20127AD7886CDD597D9B4D5E /* ProviderOpenTargetSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProviderOpenTargetSettings.swift; sourceTree = "<group>"; };
 		45987E59A5D44BD7D0841930 /* ProviderOpenTargetTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProviderOpenTargetTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -101,6 +105,7 @@
 			children = (
 				A1F180000000000000000002 /* ResetCountdownFormatter.swift */,
 				208068B450CFEC9A46BE1DDB /* ProviderOpenTarget.swift */,
+				AD10C1000000000000000001 /* TerminalLoginWindow.swift */,
 				5DC95DD2D94D1838392914C9 /* UsageAggregator.swift */,
 				4AC342FD7BBE92CE7A1B4611 /* UsageModels.swift */,
 				F1790002AABBCCDDEEFF0022 /* RailMotionRuntime.swift */,
@@ -125,6 +130,7 @@
 				AC0000000000000000000014 /* CloudAndCredentialSafetyTests.swift */,
 				A1F180000000000000000004 /* ResetCountdownFormatterTests.swift */,
 				45987E59A5D44BD7D0841930 /* ProviderOpenTargetTests.swift */,
+				AD10C1000000000000000002 /* TerminalLoginWindowTests.swift */,
 				E6B7F6D8CE9C258C20073993 /* UsageDockTests.swift */,
 			);
 			path = UsageDockTests;
@@ -293,6 +299,7 @@
 				A1F180000000000000000003 /* ResetCountdownFormatterTests.swift in Sources */,
 				783F082854674C7BEF87792B /* UsageDockTests.swift in Sources */,
 				B82FE277B084AE83B84EA3E1 /* ProviderOpenTargetTests.swift in Sources */,
+				AD10C1000000000000000004 /* TerminalLoginWindowTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -321,6 +328,7 @@
 				E38D602F3A4237BC266D148E /* UsageDockApp.swift in Sources */,
 				F5BFCD40C14CAA5A9578423E /* UsageModels.swift in Sources */,
 				6043A2A82ADC529F97BC86F2 /* ProviderOpenTarget.swift in Sources */,
+				AD10C1000000000000000003 /* TerminalLoginWindow.swift in Sources */,
 				F1790001AABBCCDDEEFF0011 /* RailMotionRuntime.swift in Sources */,
 				A1F17D770000000000000001 /* UsageDockLanguage.swift in Sources */,
 				47E928EEB906014B8A0B13C7 /* UsageStore.swift in Sources */,
