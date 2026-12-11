@@ -1765,7 +1765,7 @@ final class UsageStore: ObservableObject {
         }
         if let lastSuccess = history.lastSuccessAt {
             let elapsed = date.timeIntervalSince(lastSuccess)
-            let interval: TimeInterval = provider == .claude && !manual ? 5 * 60 : 60
+            let interval: TimeInterval = (provider == .claude || provider == .antigravity) && !manual ? 5 * 60 : 60
             if elapsed < interval || (provider == .claude && manual && elapsed <= 60) { return false }
         }
         return true

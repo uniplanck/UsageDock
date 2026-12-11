@@ -98,8 +98,8 @@ final class UsageStoreRefreshPolicyTests: XCTestCase {
     }
 
     func testOtherProvidersKeepSixtySecondInterval() async {
-        let h = Harness(providers: [.codex, .antigravity, .kimi, .grok])
-        for provider in [.codex, .antigravity, .kimi, .grok] as [ProviderID] {
+        let h = Harness(providers: [.codex, .kimi, .grok])
+        for provider in [.codex, .kimi, .grok] as [ProviderID] {
             await h.store.refreshProvider(provider)
         }
         h.advance(59)
@@ -112,6 +112,26 @@ final class UsageStoreRefreshPolicyTests: XCTestCase {
             await h.store.refreshProvider(account.provider)
             XCTAssertEqual(h.calls[account.id], 2)
         }
+    }
+
+    func testAntigravityAutomaticFetchesAreFiveMinutesApartButManualRefreshFetches() async {
+        let h = Harness(providers: [.antigravity])
+        await h.refresh()
+        XCTAssertEqual(h.count, 1)
+        h.advance(60)
+        await h.refresh()
+        XCTAssertEqual(h.count, 1)
+        await h.refresh(manual: true)
+        XCTAssertEqual(h.count, 2)
+        h.advance(60)
+        await h.refresh()
+        XCTAssertEqual(h.count, 2)
+        h.advance(239.999)
+        await h.refresh()
+        XCTAssertEqual(h.count, 2)
+        h.advance(0.001)
+        await h.refresh()
+        XCTAssertEqual(h.count, 3)
     }
 
     func testIntervalsAndBackoffArePerAccount() async {
@@ -5837,7 +5857,7 @@ final class AntigravitySecondAccountTests: XCTestCase {
                 return native
             }
             profileFetches += 1
-            let fetched = try await AntigravityUsageAdapter(account: account).fetchAccounts()
+            let fetched = try await AntigravityUsageAdapter(account: account, networkProbe: { true }).fetchAccounts()
             return try XCTUnwrap(fetched.first)
         })
         store.accounts = [native, profile]
@@ -5999,6 +6019,179 @@ final class AntigravityBrowserBlockingTests: XCTestCase {
 
         XCTAssertEqual(buckets.map(\.quotaID), ["antigravity-gemini-models-fiveHour"])
         XCTAssertEqual(try XCTUnwrap(buckets.first?.percentUsed), 0.4, accuracy: 0.000001)
+    }
+
+    private static let usageRow = "printf 'Gemini Models\\t5 hour\\t60%%\\t2026-11-29T10:00:00Z\\n'"
+    private static let browserAttempt = "open 'https://accounts.google.com/o/oauth2/auth?x=1'; exit 0"
+    private static let signInMessage = "Antigravity login is required. Sign in to this account with agy, then retry."
+    private static let unconfirmedMessage = "Antigravity: sign-in check failed. Retrying before asking you to sign in."
+    private static let eligibilityMessage =
+        "Antigravity: Google is asking to verify this account (eligibility check failed). Verify it in your browser, or retry later."
+
+    private func guarded(
+        _ executable: URL,
+        key: String,
+        tracker: AntigravityUsageAdapter.SignInFailureTracker,
+        networkProbe: @escaping () async -> Bool = { true }
+    ) async throws -> [UsageBucket] {
+        try await AntigravityUsageAdapter.fetchBucketsGuarded(
+            executable: executable, environment: ["PATH": "/usr/bin:/bin"], key: key, timeout: 10,
+            networkProbe: networkProbe, retryDelay: 0.05, confirmations: 3, tracker: tracker
+        )
+    }
+
+    /// Counts runs in `runs` next to the fixture and lets `body` branch on `$n`.
+    private func makeCountingFixture(_ body: String) throws -> URL {
+        try makeUsageFixture("""
+        d="${0%/agy}"
+        n=$(($(cat "$d/runs" 2>/dev/null || echo 0) + 1))
+        echo "$n" > "$d/runs"
+        \(body)
+        """)
+    }
+
+    private func runs(_ executable: URL) -> Int {
+        let url = executable.deletingLastPathComponent().appendingPathComponent("runs")
+        return (try? String(contentsOf: url, encoding: .utf8)).flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 0
+    }
+
+    func testUnavailableNetworkSkipsAgyAndIsNotSignIn() async throws {
+        let executable = try makeCountingFixture(Self.browserAttempt)
+        let tracker = AntigravityUsageAdapter.SignInFailureTracker()
+        var probes = 0
+        do {
+            _ = try await guarded(executable, key: "offline", tracker: tracker, networkProbe: {
+                probes += 1
+                return false
+            })
+            XCTFail("An offline refresh must not run agy")
+        } catch UsageAdapterError.invalidResponse(let message) {
+            XCTAssertEqual(message, "Antigravity: network is unavailable. Will retry.")
+            XCTAssertEqual(UsageDockLanguage.japanese.localized(message), "Antigravity: ネットワークに接続できません。あとで再試行します。")
+        }
+        XCTAssertEqual(probes, 1)
+        XCTAssertEqual(runs(executable), 0)
+        XCTAssertEqual(tracker.count(for: "offline"), 0)
+    }
+
+    func testNetworkLostBeforeRetryIsNotSignIn() async throws {
+        let executable = try makeCountingFixture(Self.browserAttempt)
+        let tracker = AntigravityUsageAdapter.SignInFailureTracker()
+        var probes = 0
+        do {
+            _ = try await guarded(executable, key: "flaky", tracker: tracker, networkProbe: {
+                probes += 1
+                return probes == 1
+            })
+            XCTFail("A retry without network must not require sign-in")
+        } catch UsageAdapterError.invalidResponse(let message) {
+            XCTAssertEqual(message, "Antigravity: network is unavailable. Will retry.")
+        }
+        XCTAssertEqual(runs(executable), 1)
+        XCTAssertEqual(tracker.count(for: "flaky"), 0)
+    }
+
+    func testBrowserAttemptFollowedBySuccessfulRetryReturnsUsage() async throws {
+        let executable = try makeCountingFixture("""
+        [ "$n" -eq 1 ] && { \(Self.browserAttempt); }
+        \(Self.usageRow)
+        """)
+        let tracker = AntigravityUsageAdapter.SignInFailureTracker()
+        let buckets = try await guarded(executable, key: "blip", tracker: tracker)
+
+        XCTAssertEqual(buckets.map(\.quotaID), ["antigravity-gemini-models-fiveHour"])
+        XCTAssertEqual(runs(executable), 2)
+        XCTAssertEqual(tracker.count(for: "blip"), 0)
+    }
+
+    func testRepeatedBrowserAttemptsRequireSignInOnlyAfterConfirmations() async throws {
+        let executable = try makeCountingFixture(Self.browserAttempt)
+        let tracker = AntigravityUsageAdapter.SignInFailureTracker()
+        for attempt in 1...2 {
+            do {
+                _ = try await guarded(executable, key: "expired", tracker: tracker)
+                XCTFail("A browser attempt must not return usage")
+            } catch UsageAdapterError.invalidResponse(let message) {
+                XCTAssertEqual(message, Self.unconfirmedMessage)
+                XCTAssertFalse(AccountRefreshState.failure(UsageAdapterError.invalidResponse(message)).requiresSignIn)
+            }
+            XCTAssertEqual(tracker.count(for: "expired"), attempt)
+        }
+        do {
+            _ = try await guarded(executable, key: "expired", tracker: tracker)
+            XCTFail("Confirmed browser attempts must require sign-in")
+        } catch UsageAdapterError.authenticationExpired(let message) {
+            XCTAssertEqual(message, Self.signInMessage)
+        }
+        XCTAssertEqual(runs(executable), 6)
+        XCTAssertEqual(AntigravityUsageAdapter.SignInFailureTracker.shared.count(for: "expired"), 0)
+    }
+
+    func testSuccessResetsConsecutiveSignInFailures() async throws {
+        let failing = try makeCountingFixture(Self.browserAttempt)
+        let working = try makeUsageFixture(Self.usageRow)
+        let tracker = AntigravityUsageAdapter.SignInFailureTracker()
+        for _ in 1...2 {
+            _ = try? await guarded(failing, key: "reset", tracker: tracker)
+        }
+        XCTAssertEqual(tracker.count(for: "reset"), 2)
+
+        _ = try await guarded(working, key: "reset", tracker: tracker)
+        XCTAssertEqual(tracker.count(for: "reset"), 0)
+
+        do {
+            _ = try await guarded(failing, key: "reset", tracker: tracker)
+            XCTFail("A browser attempt must not return usage")
+        } catch UsageAdapterError.invalidResponse(let message) {
+            XCTAssertEqual(message, Self.unconfirmedMessage)
+        }
+        XCTAssertEqual(tracker.count(for: "reset"), 1)
+    }
+
+    func testEligibilityFailureIsNotSignInAndResetsFailures() async throws {
+        let executable = try makeCountingFixture("""
+        echo 'Eligibility check failed: Your current account is not eligible for Antigravity. Verify your account to continue.' >&2
+        exit 1
+        """)
+        do {
+            _ = try await AntigravityUsageAdapter.fetchBuckets(executable: executable, environment: ["PATH": "/usr/bin:/bin"], timeout: 10)
+            XCTFail("An eligibility failure must not return usage")
+        } catch UsageAdapterError.invalidResponse(let message) {
+            XCTAssertEqual(message, Self.eligibilityMessage)
+            XCTAssertFalse(AccountRefreshState.failure(UsageAdapterError.invalidResponse(message)).requiresSignIn)
+            XCTAssertEqual(UsageDockLanguage.japanese.localized(message),
+                           "Antigravity: Google がこのアカウントの確認を求めています（利用資格の確認に失敗）。ブラウザで確認するか、しばらくしてから再試行してください。")
+        }
+
+        let tracker = AntigravityUsageAdapter.SignInFailureTracker()
+        tracker.recordFailure(for: "eligibility")
+        tracker.recordFailure(for: "eligibility")
+        do {
+            _ = try await guarded(executable, key: "eligibility", tracker: tracker)
+            XCTFail("An eligibility failure must not return usage")
+        } catch UsageAdapterError.invalidResponse(let message) {
+            XCTAssertEqual(message, Self.eligibilityMessage)
+        }
+        XCTAssertEqual(tracker.count(for: "eligibility"), 0)
+        XCTAssertEqual(runs(executable), 2)
+    }
+
+    func testRunsForTheSameKeyDoNotOverlap() async throws {
+        let executable = try makeUsageFixture("""
+        d="${0%/agy}"
+        echo start >> "$d/log"
+        /bin/sleep 0.3
+        echo end >> "$d/log"
+        \(Self.usageRow)
+        """)
+        let tracker = AntigravityUsageAdapter.SignInFailureTracker()
+        async let first = guarded(executable, key: "serial", tracker: tracker)
+        async let second = guarded(executable, key: "serial", tracker: tracker)
+        let results = try await [first, second]
+
+        XCTAssertEqual(results.map(\.count), [1, 1])
+        let log = try String(contentsOf: executable.deletingLastPathComponent().appendingPathComponent("log"), encoding: .utf8)
+        XCTAssertEqual(log.split(whereSeparator: \.isNewline), ["start", "end", "start", "end"])
     }
 
     private func makeFixtureDirectory() throws -> URL {
