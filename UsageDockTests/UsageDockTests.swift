@@ -1014,7 +1014,7 @@ final class ClaudeCredentialResolverTests: XCTestCase {
 @MainActor
 private final class RecordingClaudeLoginOpener: ClaudeLoginOpening {
     var directories: [URL] = []
-    func openLogin(configDirectory: URL) throws { directories.append(configDirectory) }
+    func openLogin(configDirectory: URL, accountID: UUID) throws { directories.append(configDirectory) }
 }
 
 @MainActor

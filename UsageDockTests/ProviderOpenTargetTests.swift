@@ -212,10 +212,18 @@ final class ProviderOpenTargetTests: XCTestCase {
             TerminalClaudeLoginOpener.command(configDirectory: config),
             "CLAUDE_CONFIG_DIR='/tmp/space '\\''quote'\\'' $(touch ignored)' claude auth login"
         )
-        let script = TerminalClaudeLoginOpener.appleScript(command: "echo \"quoted\"\\path\nnext")
-        XCTAssertTrue(script.contains("tell application \"Terminal\""))
-        XCTAssertTrue(script.contains("activate"))
-        XCTAssertTrue(script.contains("\\\"quoted\\\"\\\\path\" & linefeed & \"next"))
+    }
+
+    func testClaudeLoginKeyIsSharedForDefaultDirectoryAndPerAccountOtherwise() {
+        let id = UUID(uuidString: "A1B2C3D4-0000-4000-8000-000000000001")!
+        XCTAssertEqual(
+            TerminalClaudeLoginOpener.loginKey(configDirectory: ClaudeConfiguration.defaultDirectory, accountID: id).identifier,
+            "claude:default"
+        )
+        XCTAssertEqual(
+            TerminalClaudeLoginOpener.loginKey(configDirectory: URL(fileURLWithPath: "/tmp/profile/.claude"), accountID: id).identifier,
+            "claude:a1b2c3d4"
+        )
     }
 
     func testClaudeLoginShellCommandPassesTheExactDirectory() async {
@@ -254,6 +262,7 @@ final class ProviderOpenTargetTests: XCTestCase {
         XCTAssertTrue(disconnected)
         XCTAssertTrue(fusion)
         XCTAssertEqual(loginOpener.directories.map(\.path), ["/tmp/profile's", "/tmp/profile's"])
+        XCTAssertEqual(loginOpener.accountIDs, [account.id, account.id])
         XCTAssertEqual(targetOpener.apps, [app.url])
         XCTAssertTrue(targetOpener.links.isEmpty)
     }
@@ -307,7 +316,11 @@ final class ProviderOpenTargetTests: XCTestCase {
 @MainActor
 private final class TestClaudeLoginOpener: ClaudeLoginOpening {
     var directories: [URL] = []
-    func openLogin(configDirectory: URL) throws { directories.append(configDirectory) }
+    var accountIDs: [UUID] = []
+    func openLogin(configDirectory: URL, accountID: UUID) throws {
+        directories.append(configDirectory)
+        accountIDs.append(accountID)
+    }
 }
 
 @MainActor

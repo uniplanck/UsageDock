@@ -1156,7 +1156,7 @@ final class UsageStore: ObservableObject {
                 providerOpenStatuses[.claude] = .profileDirectoryMissing
                 return false
             }
-            try claudeLoginOpener.openLogin(configDirectory: directory)
+            try claudeLoginOpener.openLogin(configDirectory: directory, accountID: account.id)
             providerOpenStatuses[.claude] = nil
             return true
         } catch {
@@ -1316,6 +1316,15 @@ final class UsageStore: ObservableObject {
             }
             refreshStates[provider] = .idle
             if provider == .antigravity { scheduleAntigravityLoginRefresh(accountID: accountID) }
+            return true
+        } catch UsageProfileLoginError.loginWindowAlreadyOpen {
+            // The earlier login window is still signing in and is now in front.
+            // Its profile was added on the first press, so nothing is added again.
+            refreshStates[provider] = .idle
+            if provider == .antigravity,
+               let existing = accounts.first(where: { $0.provider == .antigravity && $0.source == .currentSession }) {
+                scheduleAntigravityLoginRefresh(accountID: existing.id)
+            }
             return true
         } catch {
             refreshStates[provider] = .failed(error.localizedDescription)
@@ -2092,10 +2101,13 @@ enum MultiplierDetectionState: Equatable {
 
 private enum UsageProfileLoginError: LocalizedError {
     case launchFailed(String)
+    /// A login window for the same profile is still running; it was brought to the front.
+    case loginWindowAlreadyOpen
 
     var errorDescription: String? {
         switch self {
         case .launchFailed(let message): return message
+        case .loginWindowAlreadyOpen: return "A login window is already open. It was brought to the front."
         }
     }
 }
@@ -2107,7 +2119,7 @@ private enum UsageProfileLoginLauncher {
         }
         if provider == .antigravity {
             let account = UsageAccount(provider: provider, name: "Antigravity Login", source: .currentSession, buckets: [])
-            try openAntigravityLogin(for: account)
+            if try openAntigravityLogin(for: account) == .reused { throw UsageProfileLoginError.loginWindowAlreadyOpen }
             return account
         }
         let id = UUID()
@@ -2121,7 +2133,16 @@ private enum UsageProfileLoginLauncher {
             try FileManager.default.createDirectory(at: credentialURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         }
 
-        try openTerminal(provider: provider, command: terminalCommand(provider: provider, profileHome: profileHome))
+        // Every press mints a new UUID, so all new-profile logins share the `<provider>:new` window.
+        let outcome = try openTerminal(
+            provider: provider, key: .newProfile(provider),
+            command: terminalCommand(provider: provider, profileHome: profileHome)
+        )
+        if outcome == .reused {
+            // The running window signs in to the profile added on the earlier press.
+            try? FileManager.default.removeItem(at: profileHome)
+            throw UsageProfileLoginError.loginWindowAlreadyOpen
+        }
 
         let supportsMultiplier = provider == .claude || provider == .codex
         return UsageAccount(
@@ -2148,23 +2169,26 @@ private enum UsageProfileLoginLauncher {
             .appendingPathComponent(id.uuidString, isDirectory: true)
     }
 
-    static func openAntigravityLogin(for account: UsageAccount) throws {
+    @discardableResult
+    static func openAntigravityLogin(for account: UsageAccount) throws -> TerminalLoginWindow.Outcome {
         let environment = try AntigravityUsageAdapter.profileEnvironment(for: account)
         let home = environment["HOME"].map { URL(fileURLWithPath: $0, isDirectory: true) }
             ?? FileManager.default.homeDirectoryForCurrentUser
-        try openTerminal(provider: .antigravity, command: terminalCommand(
+        // The current agy session (no profile environment) has one shared window.
+        let key: TerminalLoginKey = environment.isEmpty
+            ? .defaultProfile(.antigravity)
+            : .account(.antigravity, id: account.id)
+        return try openTerminal(provider: .antigravity, key: key, command: terminalCommand(
             provider: .antigravity, profileHome: home, antigravityEnvironment: environment
         ))
     }
 
-    private static func openTerminal(provider: ProviderID, command: String) throws {
-        let appleScript = "tell application \"Terminal\" to do script \"\(appleScriptEscaped(command))\""
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-e", appleScript]
-        try process.run()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else {
+    private static func openTerminal(
+        provider: ProviderID, key: TerminalLoginKey, command: String
+    ) throws -> TerminalLoginWindow.Outcome {
+        do {
+            return try TerminalLoginWindow.open(key: key, command: command)
+        } catch {
             throw UsageProfileLoginError.launchFailed("Could not open Terminal for \(provider.displayName) profile login.")
         }
     }
@@ -2252,11 +2276,5 @@ private enum UsageProfileLoginLauncher {
 
     private static func shellQuote(_ value: String) -> String {
         "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
-    }
-
-    private static func appleScriptEscaped(_ value: String) -> String {
-        value
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
     }
 }

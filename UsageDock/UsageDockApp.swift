@@ -49,6 +49,8 @@ struct UsageDockApp: App {
             NSApplication.shared.setActivationPolicy(.accessory)
             panelController.show()
             usageStore.startAutoRefresh()
+            // Close finished login windows left from an earlier run (only if Terminal is already running).
+            TerminalLoginWindow.cleanUpFinishedWindowsInBackground()
         }
     }
 

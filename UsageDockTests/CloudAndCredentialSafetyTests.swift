@@ -85,7 +85,7 @@ final class CloudKimiSnapshotTests: XCTestCase {
 @MainActor
 private final class SafetyLoginOpener: ClaudeLoginOpening {
     var calls = 0
-    func openLogin(configDirectory: URL) throws { calls += 1 }
+    func openLogin(configDirectory: URL, accountID: UUID) throws { calls += 1 }
 }
 
 @MainActor

@@ -46,7 +46,7 @@ enum ProviderOpenStatus {
 
 @MainActor
 protocol ClaudeLoginOpening {
-    func openLogin(configDirectory: URL) throws
+    func openLogin(configDirectory: URL, accountID: UUID) throws
 }
 
 @MainActor
@@ -57,24 +57,20 @@ struct TerminalClaudeLoginOpener: ClaudeLoginOpening {
         return "CLAUDE_CONFIG_DIR=\(quoted) claude auth login"
     }
 
-    static func appleScript(command: String) -> String {
-        let escaped = command.replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\"", with: "\\\"")
-            .replacingOccurrences(of: "\r", with: "\" & return & \"")
-            .replacingOccurrences(of: "\n", with: "\" & linefeed & \"")
-        return "tell application \"Terminal\"\nactivate\ndo script \"\(escaped)\"\nend tell"
+    /// The default Claude directory has a single window; other profiles get one per account.
+    static func loginKey(configDirectory: URL, accountID: UUID) -> TerminalLoginKey {
+        ClaudeConfiguration.isDefault(configDirectory)
+            ? .defaultProfile(.claude)
+            : .account(.claude, id: accountID)
     }
 
-    func openLogin(configDirectory: URL) throws {
-        guard let script = NSAppleScript(source: Self.appleScript(command: Self.command(configDirectory: configDirectory))) else {
-            throw LoginError.unavailable
-        }
-        var error: NSDictionary?
-        script.executeAndReturnError(&error)
-        if error != nil { throw LoginError.unavailable }
+    func openLogin(configDirectory: URL, accountID: UUID) throws {
+        // A sign-in that is still running for this profile is brought to the front instead.
+        try TerminalLoginWindow.open(
+            key: Self.loginKey(configDirectory: configDirectory, accountID: accountID),
+            command: Self.command(configDirectory: configDirectory)
+        )
     }
-
-    private enum LoginError: Error { case unavailable }
 }
 
 extension ProviderID {
