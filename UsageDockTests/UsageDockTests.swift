@@ -4287,7 +4287,7 @@ final class ClaudeUltraDisplayTests: XCTestCase {
                                  HoverDetailMetrics.height(rowCount: rows) + 0.5, file: file, line: line)
     }
 
-    func testClaudeDisplayShowsFiveHourThenFableThenWeeklyOnlyWhenAPIReportsFiveHour() throws {
+    func testClaudeDisplayShowsFiveHourThenWeeklyThenFableOnlyWhenAPIReportsFiveHour() throws {
         let fixtures = try [legacyBuckets(), limitsBuckets()]
         for buckets in fixtures {
             XCTAssertTrue(buckets.contains { $0.kind == .fiveHour })
@@ -4300,18 +4300,18 @@ final class ClaudeUltraDisplayTests: XCTestCase {
             store.accounts = [account]
             let target = RailDisplayTarget.account(id: account.id, provider: .claude)
 
-            // The response has 5h: 5h, fable, 1w everywhere, and 5h counts toward pressure.
+            // The response has 5h: 5h, 1w, fable everywhere, and 5h counts toward pressure.
             let summary = store.summary(for: target, now: now)
-            XCTAssertEqual(summary.aggregates.map(\.label), ["5h", "fable", "1w"])
-            XCTAssertEqual(summary.aggregates.map(\.kind), [.fiveHour, .modelSpecific, .weekly])
+            XCTAssertEqual(summary.aggregates.map(\.label), ["5h", "1w", "fable"])
+            XCTAssertEqual(summary.aggregates.map(\.kind), [.fiveHour, .weekly, .modelSpecific])
             XCTAssertEqual(summary.aggregates.map(\.resetsAt), [
-                date("2026-11-12T03:00:00Z"), date("2026-11-17T01:00:00Z"), date("2026-11-18T01:00:00Z")
+                date("2026-11-12T03:00:00Z"), date("2026-11-18T01:00:00Z"), date("2026-11-17T01:00:00Z")
             ])
             XCTAssertEqual(summary.pressurePercent ?? -1, 0.53, accuracy: 0.0001)
-            XCTAssertEqual(store.summary(for: .claude, now: now).aggregates.map(\.label), ["5h", "fable", "1w"])
+            XCTAssertEqual(store.summary(for: .claude, now: now).aggregates.map(\.label), ["5h", "1w", "fable"])
             XCTAssertEqual(
                 store.summaries(now: now).first(where: { $0.provider == .claude })?.aggregates.map(\.label),
-                ["5h", "fable", "1w"]
+                ["5h", "1w", "fable"]
             )
             XCTAssertEqual(store.railDisplayPercent(for: target, source: .automatic, now: now) ?? -1, 0.53, accuracy: 0.0001)
             XCTAssertEqual(store.railResetDate(for: target, source: .automatic, now: now), date("2026-11-12T03:00:00Z"))
@@ -4320,12 +4320,12 @@ final class ClaudeUltraDisplayTests: XCTestCase {
             assertHoverFits(store, target: target, rows: summary.aggregates.count, height: 240)
             XCTAssertEqual(store.accounts.first?.buckets.map(\.quotaID), buckets.map(\.quotaID))
 
-            // The same account after a response without 5h: fable, then 1w, as before.
+            // The same account after a response without 5h: 1w, then fable.
             account.buckets = buckets.filter { $0.kind != .fiveHour }
             account.claudePlan = plan("ultra")
             store.accounts = [account]
             let without = store.summary(for: target, now: now)
-            XCTAssertEqual(without.aggregates.map(\.label), ["fable", "1w"])
+            XCTAssertEqual(without.aggregates.map(\.label), ["1w", "fable"])
             XCTAssertEqual(without.pressurePercent ?? -1, 0.21, accuracy: 0.0001)
             XCTAssertEqual(store.railDisplayPercent(for: target, source: .automatic, now: now) ?? -1, 0.21, accuracy: 0.0001)
             XCTAssertEqual(store.railResetDate(for: target, source: .automatic, now: now), date("2026-11-18T01:00:00Z"))
@@ -4351,10 +4351,10 @@ final class ClaudeUltraDisplayTests: XCTestCase {
         store.accounts = [account]
         let target = RailDisplayTarget.account(id: account.id, provider: .claude)
 
-        // Ultra + empty 5h (0%, no reset): hidden, so 5h choices use fable.
-        XCTAssertEqual(store.summary(for: target, now: now).aggregates.map(\.label), ["fable", "1w"])
+        // Ultra + empty 5h (0%, no reset): hidden, so 5h choices use 1w.
+        XCTAssertEqual(store.summary(for: target, now: now).aggregates.map(\.label), ["1w", "fable"])
         XCTAssertFalse(ClaudeQuotaDisplay.hasFiveHour(account.buckets, plan: account.claudePlan))
-        XCTAssertEqual(store.railAggregate(for: target, source: .fiveHour, now: now)?.label, "fable")
+        XCTAssertEqual(store.railAggregate(for: target, source: .fiveHour, now: now)?.label, "1w")
         // Stored data still keeps the parsed 5h window.
         XCTAssertTrue(store.accounts[0].buckets.contains { $0.kind == .fiveHour })
 
@@ -4362,7 +4362,7 @@ final class ClaudeUltraDisplayTests: XCTestCase {
         for other in [plan("max", "default_claude_max_5x"), plan("pro"), nil] {
             account.claudePlan = other
             store.accounts = [account]
-            XCTAssertEqual(store.summary(for: target, now: now).aggregates.map(\.label), ["5h", "fable", "1w"])
+            XCTAssertEqual(store.summary(for: target, now: now).aggregates.map(\.label), ["5h", "1w", "fable"])
         }
 
         // Ultra with real 5h usage (percent or a reset time) is shown.
@@ -4378,16 +4378,16 @@ final class ClaudeUltraDisplayTests: XCTestCase {
             }
             store.accounts = [account]
             let summary = store.summary(for: target, now: now)
-            XCTAssertEqual(summary.aggregates.map(\.label), ["5h", "fable", "1w"])
+            XCTAssertEqual(summary.aggregates.map(\.label), ["5h", "1w", "fable"])
             XCTAssertEqual(store.railAggregate(for: target, source: .fiveHour, now: now)?.kind, .fiveHour)
         }
 
         // A sign-in prompt clears the displayed values but must not hide a used 5h row.
         store.recordRefreshFailure(UsageAdapterError.authenticationExpired("fixture"), for: account.id)
-        XCTAssertEqual(store.summary(for: target, now: now).aggregates.map(\.label), ["5h", "fable", "1w"])
+        XCTAssertEqual(store.summary(for: target, now: now).aggregates.map(\.label), ["5h", "1w", "fable"])
     }
 
-    func testClaudeFusionOrdersFiveHourFableWeeklyWhenAccountsListWindowsDifferently() {
+    func testClaudeFusionOrdersFiveHourWeeklyFableWhenAccountsListWindowsDifferently() {
         let suiteName = "UsageDockTests.ClaudeFusion.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -4408,20 +4408,20 @@ final class ClaudeUltraDisplayTests: XCTestCase {
         store.setFusionEnabled(true, for: .claude)
 
         let summary = store.summary(for: .provider(.claude), now: now)
-        XCTAssertEqual(summary.aggregates.map(\.label), ["5h", "fable", "1w"])
-        XCTAssertEqual(summary.aggregates.map(\.accountCount), [1, 1, 2])
+        XCTAssertEqual(summary.aggregates.map(\.label), ["5h", "1w", "fable"])
+        XCTAssertEqual(summary.aggregates.map(\.accountCount), [1, 2, 1])
         XCTAssertEqual(summary.aggregates.first?.percentUsed ?? -1, 0.9, accuracy: 0.0001)
         XCTAssertEqual(summary.pressurePercent ?? -1, 0.9, accuracy: 0.0001)
         XCTAssertEqual(store.railTargets(), [.provider(.claude)])
 
-        // Without any 5h in the fused accounts: fable, then 1w.
+        // Without any 5h in the fused accounts: 1w, then fable.
         store.accounts[1].buckets.removeAll { $0.kind == .fiveHour }
         let without = store.summary(for: .provider(.claude), now: now)
-        XCTAssertEqual(without.aggregates.map(\.label), ["fable", "1w"])
+        XCTAssertEqual(without.aggregates.map(\.label), ["1w", "fable"])
         XCTAssertEqual(without.pressurePercent ?? -1, 0.3, accuracy: 0.0001)
     }
 
-    func testClaudeFiveHourRailSourceUsesFiveHourAndFallsBackToFableThenWeeklyThenAuto() throws {
+    func testClaudeFiveHourRailSourceUsesFiveHourAndFallsBackToWeeklyThenFableThenAuto() throws {
         let suiteName = "UsageDockTests.ClaudeFiveHourRail.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
@@ -4469,31 +4469,36 @@ final class ClaudeUltraDisplayTests: XCTestCase {
         XCTAssertNil(store.railDisplayPercent(for: target, source: .fiveHour, now: now))
 
         // The response no longer has 5h (for example after an upgrade): 5h choices,
-        // including one pinned to the vanished 5h quota ID, use fable.
+        // including one pinned to the vanished 5h quota ID, use 1w (the all-model
+        // limit, first after 5h in the display order).
         account.buckets = buckets.filter { $0.kind != .fiveHour }
         store.accounts = [account]
         for source in [RailQuotaSource.fiveHour, .bucket(quotaID: fiveHourID)] {
             let aggregate = try XCTUnwrap(store.railAggregate(for: target, source: source, now: now))
-            XCTAssertEqual(aggregate.quotaID, fableID)
-            XCTAssertEqual(aggregate.label, "fable")
-            XCTAssertEqual(store.railDisplayPercent(for: target, source: source, now: now) ?? -1, 0.07, accuracy: 0.0001)
-            XCTAssertEqual(store.railResetDate(for: target, source: source, now: now), date("2026-11-17T01:00:00Z"))
+            XCTAssertEqual(aggregate.quotaID, weeklyID)
+            XCTAssertEqual(aggregate.label, "1w")
+            XCTAssertEqual(store.railDisplayPercent(for: target, source: source, now: now) ?? -1, 0.21, accuracy: 0.0001)
+            XCTAssertEqual(store.railResetDate(for: target, source: source, now: now), date("2026-11-18T01:00:00Z"))
         }
         XCTAssertEqual(store.railResetDate(for: target, source: store.railTimeSource(for: target), now: now),
-                       date("2026-11-17T01:00:00Z"))
+                       date("2026-11-18T01:00:00Z"))
+        // A slot the user set to fable keeps fable.
+        XCTAssertEqual(store.railAggregate(for: target, source: .bucket(quotaID: fableID), now: now)?.quotaID, fableID)
+        XCTAssertEqual(store.railDisplayPercent(for: target, source: .bucket(quotaID: fableID), now: now) ?? -1,
+                       0.07, accuracy: 0.0001)
         // A missing non-5h quota stays selected (no value) until it returns.
         XCTAssertNil(store.railAggregate(for: target, source: .bucket(quotaID: "claude-seven-day-opus"), now: now))
 
-        // Without fable (hidden here), 5h falls back to 1w.
+        // Without 1w (hidden here), 5h falls back to fable.
         account.buckets = buckets.filter { $0.kind != .fiveHour }.map { bucket in
             var copy = bucket
-            copy.isEnabled = bucket.quotaID != fableID
+            copy.isEnabled = bucket.quotaID != weeklyID
             return copy
         }
         store.accounts = [account]
-        XCTAssertEqual(store.railAggregate(for: target, source: .fiveHour, now: now)?.quotaID, weeklyID)
-        XCTAssertEqual(store.railDisplayPercent(for: target, source: .fiveHour, now: now) ?? -1, 0.21, accuracy: 0.0001)
-        XCTAssertEqual(store.railResetDate(for: target, source: .fiveHour, now: now), date("2026-11-18T01:00:00Z"))
+        XCTAssertEqual(store.railAggregate(for: target, source: .fiveHour, now: now)?.quotaID, fableID)
+        XCTAssertEqual(store.railDisplayPercent(for: target, source: .fiveHour, now: now) ?? -1, 0.07, accuracy: 0.0001)
+        XCTAssertEqual(store.railResetDate(for: target, source: .fiveHour, now: now), date("2026-11-17T01:00:00Z"))
 
         // With neither (only an empty Ultra 5h), it behaves like Auto and shows no hidden value.
         account.claudePlan = plan("ultra")
@@ -4516,12 +4521,12 @@ final class ClaudeUltraDisplayTests: XCTestCase {
                                                    claudePlan: plan("max", "default_claude_max_20x"))
         XCTAssertEqual(withFiveHour, [
             .none, .automatic, .fiveHour, .weekly,
-            .bucket(quotaID: fiveHourID), .bucket(quotaID: fableID), .bucket(quotaID: weeklyID)
+            .bucket(quotaID: fiveHourID), .bucket(quotaID: weeklyID), .bucket(quotaID: fableID)
         ])
 
         let withoutFiveHour = RailQuotaSource.options(buckets: buckets.filter { $0.kind != .fiveHour }, selection: nil,
                                                       allowNone: true, provider: .claude, claudePlan: plan("ultra"))
-        XCTAssertEqual(withoutFiveHour, [.none, .automatic, .weekly, .bucket(quotaID: fableID), .bucket(quotaID: weeklyID)])
+        XCTAssertEqual(withoutFiveHour, [.none, .automatic, .weekly, .bucket(quotaID: weeklyID), .bucket(quotaID: fableID)])
 
         // Ultra with an empty 5h offers the same as no 5h; with real usage it offers 5h.
         let emptyFiveHour = buckets.map { bucket -> UsageBucket in
@@ -4572,22 +4577,22 @@ final class ClaudeUltraDisplayTests: XCTestCase {
 
         // Max 5x reports 5h.
         await refresh(buckets: parsed, plan: plan("max", "default_claude_max_5x"))
-        XCTAssertEqual(store.summary(for: target, now: now).aggregates.map(\.label), ["5h", "fable", "1w"])
+        XCTAssertEqual(store.summary(for: target, now: now).aggregates.map(\.label), ["5h", "1w", "fable"])
         XCTAssertEqual(store.accounts[0].claudePlan?.displayName, "Max 5x")
         XCTAssertEqual(store.accounts[0].claudePlan?.checkedAt, script.date)
         XCTAssertTrue(try persisted().buckets.contains { $0.kind == .fiveHour })
 
         // Upgrade: the response drops 5h, so the row and the stored window go away.
         await refresh(buckets: parsed.filter { $0.kind != .fiveHour }, plan: plan("ultra"))
-        XCTAssertEqual(store.summary(for: target, now: now).aggregates.map(\.label), ["fable", "1w"])
+        XCTAssertEqual(store.summary(for: target, now: now).aggregates.map(\.label), ["1w", "fable"])
         XCTAssertFalse(store.accounts[0].buckets.contains { $0.kind == .fiveHour })
         XCTAssertFalse(try persisted().buckets.contains { $0.kind == .fiveHour })
         XCTAssertEqual(try persisted().claudePlan?.displayName, "Ultra")
-        XCTAssertEqual(store.railAggregate(for: target, source: .fiveHour, now: now)?.label, "fable")
+        XCTAssertEqual(store.railAggregate(for: target, source: .fiveHour, now: now)?.label, "1w")
 
         // Downgrade: 5h is back on the next fetch, even if the token still says Ultra.
         await refresh(buckets: parsed, plan: plan("ultra"))
-        XCTAssertEqual(store.summary(for: target, now: now).aggregates.map(\.label), ["5h", "fable", "1w"])
+        XCTAssertEqual(store.summary(for: target, now: now).aggregates.map(\.label), ["5h", "1w", "fable"])
         XCTAssertEqual(store.railAggregate(for: target, source: .fiveHour, now: now)?.label, "5h")
         XCTAssertTrue(try persisted().buckets.contains { $0.kind == .fiveHour })
 
@@ -4597,7 +4602,7 @@ final class ClaudeUltraDisplayTests: XCTestCase {
         // A fetch without plan metadata keeps the last known plan; 5h still follows the response.
         await refresh(buckets: parsed.filter { $0.kind != .fiveHour }, plan: nil)
         XCTAssertEqual(store.accounts[0].claudePlan?.displayName, "Pro")
-        XCTAssertEqual(store.summary(for: target, now: now).aggregates.map(\.label), ["fable", "1w"])
+        XCTAssertEqual(store.summary(for: target, now: now).aggregates.map(\.label), ["1w", "fable"])
     }
 
     func testClaudeProfileIsRequestedAfterSignInAndAtMostHourly() async throws {
@@ -6803,5 +6808,263 @@ final class GrokWebNavigationPolicyTests: XCTestCase {
         XCTAssertFalse(GrokWebNavigationPolicy.isGrokHost("grok.com.evil.com"))
         XCTAssertFalse(GrokWebNavigationPolicy.isGrokHost(""))
         XCTAssertFalse(GrokWebNavigationPolicy.isGrokHost(nil))
+    }
+}
+
+@MainActor
+final class ClaudePlanLineTests: XCTestCase {
+    func testPlanLineUsesAHalfWidthMiddleDotWithOneSpaceOnEachSide() {
+        let withFiveHour = ClaudePlanLine.plan("Max 5x", hasFiveHour: true)
+        let withoutFiveHour = ClaudePlanLine.plan("Max 5x", hasFiveHour: false)
+        XCTAssertEqual(withFiveHour.localized(.japanese), "プラン: Max 5x \u{00B7} 5h枠あり")
+        XCTAssertEqual(withoutFiveHour.localized(.japanese), "プラン: Max 5x \u{00B7} 5h枠なし")
+        XCTAssertEqual(withFiveHour.localized(.english), "Plan: Max 5x \u{00B7} 5h window")
+        XCTAssertEqual(withoutFiveHour.localized(.english), "Plan: Max 5x \u{00B7} No 5h window")
+        XCTAssertEqual(ClaudePlanLine.fiveHourOnly.localized(.japanese), "5h枠あり")
+        XCTAssertEqual(ClaudePlanLine.fiveHourOnly.localized(.english), "5h window")
+        for line in [withFiveHour, withoutFiveHour] {
+            for language in [UsageDockLanguage.japanese, .english] {
+                let text = line.localized(language)
+                XCTAssertFalse(text.contains("\u{30FB}"), text) // full-width katakana middle dot
+                XCTAssertFalse(text.contains("  "), text)
+                XCTAssertEqual(text.components(separatedBy: " \u{00B7} ").count, 2, text)
+            }
+        }
+    }
+
+    func testPlanLineIsOmittedWithoutAPlanNameOrA5hWindow() {
+        XCTAssertEqual(ClaudePlanLine(planName: "Max 5x", hasFiveHour: true), .plan("Max 5x", hasFiveHour: true))
+        XCTAssertEqual(ClaudePlanLine(planName: "Ultra", hasFiveHour: false), .plan("Ultra", hasFiveHour: false))
+        XCTAssertEqual(ClaudePlanLine(planName: nil, hasFiveHour: true), .fiveHourOnly)
+        XCTAssertEqual(ClaudePlanLine(planName: "", hasFiveHour: true), .fiveHourOnly)
+        XCTAssertNil(ClaudePlanLine(planName: nil, hasFiveHour: false))
+        XCTAssertNil(ClaudePlanLine(planName: "", hasFiveHour: false))
+    }
+
+    func testAccountEditorDropsThePlanLineWhenNeitherPlanNorFiveHourIsKnown() {
+        let weekly = UsageBucket(quotaID: "claude-seven-day", label: "1w", kind: .weekly, percentUsed: 0.2)
+        let fiveHour = UsageBucket(quotaID: "claude-five-hour", label: "5h", kind: .fiveHour, percentUsed: 0.4)
+        let maxPlan = ClaudePlanInfo.make(subscriptionType: "max", rateLimitTier: "default_claude_max_5x", checkedAt: Date())
+        func height(plan: ClaudePlanInfo?, buckets: [UsageBucket]) -> CGFloat {
+            let account = UsageAccount(provider: .claude, name: "Claude", source: .profile, claudePlan: plan, buckets: buckets)
+            return NSHostingView(rootView: AccountEditor(
+                account: .constant(account), statusText: "", presentationMode: .used,
+                canMoveUp: false, canMoveDown: false, supportsMultiplier: false,
+                multiplierDetectionText: nil, onMoveUp: {}, onMoveDown: {},
+                onAutoDetectMultiplier: {}, onDelete: {}
+            ).frame(width: 800).fixedSize(horizontal: false, vertical: true)).fittingSize.height
+        }
+        // Same rows in each pair, so only the supplementary line changes the height.
+        let noLine = height(plan: nil, buckets: [weekly])
+        let planOnly = height(plan: maxPlan, buckets: [weekly])
+        XCTAssertGreaterThan(planOnly, noLine + 8)
+        let fiveHourOnly = height(plan: nil, buckets: [fiveHour, weekly])
+        let planAndFiveHour = height(plan: maxPlan, buckets: [fiveHour, weekly])
+        XCTAssertEqual(fiveHourOnly, planAndFiveHour, accuracy: 0.5)
+    }
+}
+
+/// Renders the Claude hover detail, the rail (Claude, Codex, Grok) and the
+/// Settings Claude account row in light and dark with sample data, in Japanese.
+/// Layout checks always run. PNGs are written only when USAGEDOCK_SHOT_DIR is
+/// set (for xcodebuild: TEST_RUNNER_USAGEDOCK_SHOT_DIR=/path). Appearance is
+/// set per view; the Mac's own appearance setting is never touched.
+@MainActor
+final class ClaudeLayoutScreenshotTests: XCTestCase {
+    private let shotScale: CGFloat = 2
+    private let shotMargin: CGFloat = 24
+
+    private var shotDirectory: URL? {
+        guard let path = ProcessInfo.processInfo.environment["USAGEDOCK_SHOT_DIR"], !path.isEmpty else { return nil }
+        return URL(fileURLWithPath: path, isDirectory: true)
+    }
+
+    private func sampleBuckets(for provider: ProviderID, now: Date) -> [UsageBucket] {
+        switch provider {
+        case .claude:
+            return [
+                UsageBucket(quotaID: "claude-five-hour", label: "5h", kind: .fiveHour,
+                            percentUsed: 0.53, resetsAt: now.addingTimeInterval(2 * 3_600 + 14 * 60)),
+                UsageBucket(quotaID: "claude-seven-day", label: "1w", kind: .weekly,
+                            percentUsed: 0.21, resetsAt: now.addingTimeInterval(5 * 86_400 + 3 * 3_600)),
+                UsageBucket(quotaID: "claude-seven-day-fable", label: "Fable", kind: .modelSpecific, model: "Fable",
+                            percentUsed: 0.07, resetsAt: now.addingTimeInterval(4 * 86_400 + 6 * 3_600))
+            ]
+        case .codex:
+            return [
+                UsageBucket(quotaID: "codex-five-hour", label: "5h", kind: .fiveHour,
+                            percentUsed: 0.34, resetsAt: now.addingTimeInterval(3 * 3_600 + 40 * 60)),
+                UsageBucket(quotaID: "codex-weekly", label: "1w", kind: .weekly,
+                            percentUsed: 0.62, resetsAt: now.addingTimeInterval(2 * 86_400 + 5 * 3_600))
+            ]
+        default:
+            return [
+                UsageBucket(quotaID: "grok-weekly", label: "1w", kind: .weekly,
+                            percentUsed: 0.18, resetsAt: now.addingTimeInterval(6 * 86_400 + 2 * 3_600))
+            ]
+        }
+    }
+
+    /// Pads the view, paints the window background, renders at 2x and returns the size in points.
+    @discardableResult
+    private func render<V: View>(_ content: V, dark: Bool, name: String) throws -> CGSize {
+        let view = NSHostingView(rootView: content
+            .environment(\.locale, Locale(identifier: "ja"))
+            .environment(\.colorScheme, dark ? .dark : .light)
+            .padding(shotMargin)
+            .background(Color(nsColor: .windowBackgroundColor)))
+        view.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+        let size = view.fittingSize
+        view.frame = NSRect(origin: .zero, size: size)
+        view.layoutSubtreeIfNeeded()
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: Int((size.width * shotScale).rounded(.up)),
+            pixelsHigh: Int((size.height * shotScale).rounded(.up)),
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ))
+        bitmap.size = size
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        XCTAssertGreaterThan(png.count, 1_000, name)
+        if let shotDirectory {
+            try FileManager.default.createDirectory(at: shotDirectory, withIntermediateDirectories: true)
+            try png.write(to: shotDirectory.appendingPathComponent("\(name).png"))
+            let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
+            attachment.name = name
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+        return size
+    }
+
+    /// Width a single unwrapped line needs at its natural size.
+    private func naturalWidth<V: View>(_ text: V) -> CGFloat {
+        NSHostingView(rootView: text.fixedSize()).fittingSize.width
+    }
+
+    func testClaudeHoverRailAndSettingsFitAndRenderInLightAndDark() async throws {
+        let suiteName = "UsageDockTests.ClaudeLayoutShots.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let now = Date()
+        let maxPlan = ClaudePlanInfo.make(subscriptionType: "max", rateLimitTier: "default_claude_max_5x", checkedAt: now)
+        let samples: [ProviderID: [UsageBucket]] = Dictionary(uniqueKeysWithValues: [ProviderID.claude, .codex, .grok].map {
+            ($0, sampleBuckets(for: $0, now: now))
+        })
+        // Sample data only: the injected fetcher replaces every network call.
+        let store = UsageStore(defaults: defaults, usageFetcher: { account in
+            UsageAccount(provider: account.provider, name: account.name,
+                         claudePlan: account.provider == .claude ? maxPlan : nil,
+                         buckets: samples[account.provider] ?? [])
+        })
+        let placement = PlacementStore(defaults: defaults)
+        store.appLanguage = .japanese
+        store.resetTimeDisplayMode = .relative
+        store.railShowTitle = true
+        store.railShowRemainingTime = true
+        let claude = UsageAccount(provider: .claude, name: "Claude", source: .profile, buckets: [])
+        store.accounts = [
+            claude,
+            UsageAccount(provider: .codex, name: "Codex", source: .profile, buckets: []),
+            UsageAccount(provider: .grok, name: "Grok", source: .profile, buckets: [])
+        ]
+        for provider in [ProviderID.claude, .codex, .grok] {
+            await store.refreshProvider(provider)
+        }
+        let storedClaude = try XCTUnwrap(store.accounts.first { $0.id == claude.id })
+        XCTAssertEqual(storedClaude.claudePlan?.displayName, "Max 5x")
+        let claudeTarget = RailDisplayTarget.account(id: claude.id, provider: .claude)
+        XCTAssertEqual(store.summary(for: claudeTarget).aggregates.map(\.label), ["5h", "1w", "fable"])
+        let targets = store.railTargets()
+        XCTAssertEqual(Set(targets.map(\.provider)), [.claude, .codex, .grok])
+
+        // Hover: the panel is 346 wide in relative mode and 240 high for three rows.
+        let hoverWidth: CGFloat = 346
+        let hoverHeight = HoverDetailMetrics.height(rowCount: 3)
+        XCTAssertEqual(hoverHeight, 240)
+        let hoverContentWidth = hoverWidth - CGFloat(store.bubblePointerDepth) - 14 - 16
+        let detail = ProviderDetailView(target: claudeTarget, edge: .right, usageStore: store)
+        let naturalContent = NSHostingView(rootView: detail.content.fixedSize()).fittingSize
+        // Every row (label, reset time, percent) fits on one line without shrinking.
+        XCTAssertLessThanOrEqual(naturalContent.width, hoverContentWidth, "hover content would be compressed")
+        let fittedContent = NSHostingView(rootView: detail.content
+            .frame(width: hoverContentWidth)
+            .fixedSize(horizontal: false, vertical: true)).fittingSize
+        XCTAssertLessThanOrEqual(fittedContent.height + 22, hoverHeight + 0.5, "three Claude rows must fit the hover")
+
+        // Rail: one tile per target; Claude's three windows do not add rail lines.
+        let railSize = RailMetrics.windowSize(
+            entryCount: targets.count, scale: store.railScale, itemSpacing: store.railItemSpacing,
+            innerPaddingY: store.railInnerPaddingY, showRing: store.railShowRing,
+            showPercent: store.railShowPercent, showMultiplier: store.railShowMultiplier,
+            showRemainingTime: store.railShowRemainingTime, remainingTimeFontSize: store.railRemainingTimeFontSize,
+            iconSize: store.railIconSize, percentFontSize: store.railPercentFontSize,
+            showTitle: store.railShowTitle, titleFontSize: store.railAccountLabelFontSize,
+            titleWidth: store.railTitleWidth, timeWidth: store.railTimeWidth
+        )
+        let scale = CGFloat(store.railScale)
+        for target in targets {
+            let title = Text(store.displayName(for: target))
+                .font(.system(size: CGFloat(store.railAccountLabelFontSize) * scale, weight: .medium, design: .rounded))
+            XCTAssertLessThanOrEqual(naturalWidth(title), CGFloat(store.railTitleWidth) * scale,
+                                     "rail title would be truncated: \(target.provider)")
+            let time = store.railRemainingTimeText(
+                until: store.railResetDate(for: target, source: store.railTimeSource(for: target))
+            )
+            XCTAssertNotNil(time, "\(target.provider)")
+            let timeText = Text(time ?? "—")
+                .font(.system(size: CGFloat(store.railRemainingTimeFontSize) * scale, weight: .medium, design: .rounded))
+                .monospacedDigit()
+            XCTAssertLessThanOrEqual(naturalWidth(timeText), CGFloat(store.railTimeWidth) * scale,
+                                     "rail time would be truncated: \(target.provider)")
+        }
+
+        // Settings: the plan line fits on one line inside the account row.
+        let settingsWidth: CGFloat = 630
+        let planLine = try XCTUnwrap(ClaudePlanLine(planName: storedClaude.claudePlan?.displayName,
+                                                    hasFiveHour: ClaudeQuotaDisplay.hasFiveHour(storedClaude.buckets, plan: storedClaude.claudePlan)))
+        XCTAssertEqual(planLine.localized(.japanese), "プラン: Max 5x · 5h枠あり")
+        XCTAssertLessThanOrEqual(naturalWidth(Text(planLine.localized(.japanese)).font(.caption)), settingsWidth - 28 - 30)
+
+        for dark in [false, true] {
+            let mode = dark ? "dark" : "light"
+            store.theme = dark ? .dark : .light
+
+            let hoverShot = try render(
+                ProviderDetailView(target: claudeTarget, edge: .right, usageStore: store)
+                    .frame(width: hoverWidth, height: hoverHeight),
+                dark: dark, name: "hover-\(mode)"
+            )
+            XCTAssertEqual(hoverShot.width, hoverWidth + 2 * shotMargin, accuracy: 1)
+            XCTAssertEqual(hoverShot.height, hoverHeight + 2 * shotMargin, accuracy: 1)
+
+            let railShot = try render(
+                RailView(usageStore: store, placement: placement, onTargetHover: { _, _ in },
+                         onDragCanvasWidthChange: { _, _ in }, onDragVerticalPositionChange: { _ in },
+                         onOpenSettings: {})
+                    .frame(width: railSize.width, height: railSize.height),
+                dark: dark, name: "rail-\(mode)"
+            )
+            XCTAssertEqual(railShot.width, railSize.width + 2 * shotMargin, accuracy: 1)
+            XCTAssertEqual(railShot.height, railSize.height + 2 * shotMargin, accuracy: 1)
+
+            let account = try XCTUnwrap(store.accounts.first { $0.id == claude.id })
+            let settingsShot = try render(
+                AccountEditor(
+                    account: .constant(account),
+                    statusText: store.accountStatusText(for: account),
+                    presentationMode: store.presentationMode,
+                    canMoveUp: false, canMoveDown: false, supportsMultiplier: false,
+                    multiplierDetectionText: nil, onMoveUp: {}, onMoveDown: {},
+                    onAutoDetectMultiplier: {}, onDelete: {}
+                )
+                .frame(width: settingsWidth),
+                dark: dark, name: "settings-\(mode)"
+            )
+            XCTAssertEqual(settingsShot.width, settingsWidth + 2 * shotMargin, accuracy: 1)
+            XCTAssertGreaterThan(settingsShot.height, 300)
+        }
     }
 }
