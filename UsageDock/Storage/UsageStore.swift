@@ -400,6 +400,9 @@ final class UsageStore: ObservableObject {
     private var refreshingProviders: Set<ProviderID> = []
     private var antigravityLoginPolls: Set<UUID> = []
     private var claudeAuthFailures: Set<UUID> = []
+    /// Last OAuth profile request per Claude account in this session, kept even
+    /// when the request failed so a failing profile is not retried every poll.
+    private var claudeProfileAttempts: [UUID: Date] = [:]
 
     private struct AccountRefreshHistory {
         var firstAttemptAt: Date
@@ -789,8 +792,14 @@ final class UsageStore: ObservableObject {
             return UsageAggregator.summary(for: provider, accounts: accounts, now: now)
         }
         let claudeAccounts: [UsageAccount] = accounts.filter { $0.provider == .claude }.map { account in
+            // The Ultra empty-5h check reads stored values: display copies clear
+            // them while a sign-in is required.
+            let stored = runtimeAccounts.first { $0.id == account.id }?.buckets ?? account.buckets
             var shown = account
-            shown.buckets = ClaudeQuotaDisplay.ordered(account.buckets, kind: \.kind, model: \.model).map { bucket in
+            shown.buckets = ClaudeQuotaDisplay.ordered(account.buckets, kind: \.kind, model: \.model) { bucket in
+                let original = stored.first { $0.quotaID == bucket.quotaID } ?? bucket
+                return ClaudeQuotaDisplay.hidesFiveHour(original, plan: account.claudePlan)
+            }.map { bucket in
                 var relabeled = bucket
                 relabeled.label = ClaudeQuotaDisplay.label(bucket.label, kind: bucket.kind, model: bucket.model)
                 return relabeled
@@ -883,21 +892,44 @@ final class UsageStore: ObservableObject {
         }
     }
 
-    /// Claude no longer shows 5h (or any window besides fable and 1w). A rail
-    /// slot still set to one uses fable, then 1w, then Auto instead of going blank.
+    /// Claude shows 5h only while the latest response reports it (and only
+    /// 5h, fable and 1w at all). A rail slot set to 5h while there is no 5h,
+    /// or to a window Claude does not show, uses fable, then 1w, then Auto
+    /// instead of going blank. A 5h row the user hid stays blank like any
+    /// other hidden quota.
     private func effectiveRailSource(_ source: RailQuotaSource, for target: RailDisplayTarget, now: Date) -> RailQuotaSource {
         guard target.provider == .claude else { return source }
+        let contributors = runtimeAccounts.filter { account in
+            guard account.provider == .claude, account.isEnabled else { return false }
+            if case .account(let id, _) = target { return account.id == id }
+            return true
+        }
         switch source {
         case .none, .automatic, .weekly:
             return source
         case .fiveHour:
-            break
+            if contributors.contains(where: { ClaudeQuotaDisplay.hasFiveHour($0.buckets, plan: $0.claudePlan) }) {
+                return source
+            }
         case .bucket(let quotaID):
-            let stored = runtimeAccounts.filter { $0.provider == .claude }.flatMap(\.buckets).first { $0.quotaID == quotaID }
-            guard let stored, ClaudeQuotaDisplay.position(kind: stored.kind, model: stored.model) == nil else { return source }
+            let owners = contributors.filter { $0.buckets.contains { $0.quotaID == quotaID } }
+            if let stored = owners.flatMap(\.buckets).first(where: { $0.quotaID == quotaID }) {
+                if stored.kind == .fiveHour {
+                    if owners.contains(where: { owner in
+                        owner.buckets.contains { $0.quotaID == quotaID && !ClaudeQuotaDisplay.hidesFiveHour($0, plan: owner.claudePlan) }
+                    }) { return source }
+                } else if ClaudeQuotaDisplay.position(kind: stored.kind, model: stored.model) != nil {
+                    return source
+                }
+            } else if !ClaudeQuotaDisplay.isFiveHourQuotaID(quotaID) {
+                // Other missing quotas stay selected and recover when they return.
+                return source
+            }
         }
-        // Claude summaries list fable first, then 1w.
-        return summary(for: target, now: now).aggregates.first.map { RailQuotaSource.bucket(quotaID: $0.quotaID) } ?? .automatic
+        // Claude summaries list 5h, fable, then 1w; the first non-5h row is fable or 1w.
+        return summary(for: target, now: now).aggregates
+            .first { $0.kind != .fiveHour }
+            .map { RailQuotaSource.bucket(quotaID: $0.quotaID) } ?? .automatic
     }
 
     func railPercentSource(for target: RailDisplayTarget) -> RailQuotaSource {
@@ -1619,6 +1651,7 @@ final class UsageStore: ObservableObject {
             }
 
             guard let account = accounts.first(where: { $0.id == accountID }) else { continue }
+            let requestsClaudePlanProfile = provider == .claude && shouldRequestClaudeProfile(for: account)
             if !claudeAuthFailures.contains(accountID) { accountRefreshStates[accountID] = .refreshing }
 
             do {
@@ -1644,8 +1677,11 @@ final class UsageStore: ObservableObject {
                         if account.source == .profile && credentialPath == nil {
                             throw UsageAdapterError.credentialsUnavailable("Claude profile directory is unavailable. Reconnect this profile.")
                         }
+                        let requestProfile: ((String) async throws -> (Data, URLResponse))? =
+                            requestsClaudePlanProfile ? ClaudeUsageAdapter.requestProfile : nil
                         let fetchedAccounts = try await ClaudeUsageAdapter(
-                            credentialPath: credentialPath
+                            credentialPath: credentialPath,
+                            requestProfile: requestProfile
                         ).fetchAccounts()
                         guard let first = fetchedAccounts.first else {
                             throw UsageAdapterError.invalidResponse("Claude returned no account data.")
@@ -1695,6 +1731,9 @@ final class UsageStore: ObservableObject {
                     fetched: fetched.buckets
                 )
                 let now = now()
+                if provider == .claude {
+                    applyClaudePlan(fetched.claudePlan, at: index, checkedAt: now, profileRequested: requestsClaudePlanProfile)
+                }
                 // Only a successful usage fetch resets retry and failure history.
                 refreshHistory[accountID] = AccountRefreshHistory(
                     firstAttemptAt: startedAt, lastAttemptAt: startedAt, lastSuccessAt: now
@@ -1757,6 +1796,33 @@ final class UsageStore: ObservableObject {
         } else {
             refreshStates[provider] = .failed(failureMessages.first ?? "No registered account returned live usage.")
         }
+    }
+
+    /// The OAuth profile is asked on the first fetch after a sign-in (or for a
+    /// new account) and then at most once an hour per account. It is only
+    /// reached after the usage request itself succeeded.
+    func shouldRequestClaudeProfile(for account: UsageAccount) -> Bool {
+        guard account.provider == .claude else { return false }
+        if claudeAuthFailures.contains(account.id) { return true }
+        guard let last = claudeProfileAttempts[account.id] ?? account.claudePlan?.profileCheckedAt else { return true }
+        return now().timeIntervalSince(last) >= 60 * 60
+    }
+
+    /// Plan metadata is reference only; the 5h row follows the buckets that
+    /// were just merged. A fetch without plan data keeps the last known plan.
+    private func applyClaudePlan(_ fetched: ClaudePlanInfo?, at index: Int, checkedAt: Date, profileRequested: Bool) {
+        let accountID = accounts[index].id
+        if profileRequested { claudeProfileAttempts[accountID] = checkedAt }
+        let previousProfileCheck = accounts[index].claudePlan?.profileCheckedAt
+        guard var plan = fetched else {
+            if profileRequested, accounts[index].claudePlan != nil {
+                accounts[index].claudePlan?.profileCheckedAt = checkedAt
+            }
+            return
+        }
+        plan.checkedAt = checkedAt
+        plan.profileCheckedAt = profileRequested ? checkedAt : previousProfileCheck
+        accounts[index].claudePlan = plan
     }
 
     private func shouldFetchUsage(for accountID: UUID, provider: ProviderID, manual: Bool, isLoginPoll: Bool) -> Bool {
@@ -1906,6 +1972,8 @@ final class UsageStore: ObservableObject {
                 claudeKeychainWarningIDs.remove(importedAccountID)
                 claudeAuthFailures.remove(importedAccountID)
                 refreshHistory[importedAccountID] = nil
+                // Like a sign-in: the next successful fetch also reads the plan profile.
+                claudeProfileAttempts[importedAccountID] = .distantPast
                 claudeKeychainCheckMessages[importedAccountID] = "取り込みました。更新して使用量を確認してください。"
                 refreshStates[.claude] = .idle
             } catch {

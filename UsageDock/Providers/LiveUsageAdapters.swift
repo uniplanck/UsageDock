@@ -9,20 +9,35 @@ struct ClaudeUsageAdapter: UsageProviderAdapter {
     let credentialPath: String?
     private let resolver: ClaudeCredentialResolver
     private let requestUsage: (String) async throws -> (Data, URLResponse)
+    private let requestProfile: ((String) async throws -> (Data, URLResponse))?
 
+    /// `requestProfile` is nil unless the caller wants the OAuth profile this
+    /// time (UsageStore limits that to sign-in and once an hour per account).
     init(
         credentialPath: String? = nil,
         resolver: ClaudeCredentialResolver = .shared,
-        requestUsage: @escaping (String) async throws -> (Data, URLResponse) = ClaudeUsageAdapter.requestUsage
+        requestUsage: @escaping (String) async throws -> (Data, URLResponse) = ClaudeUsageAdapter.requestUsage,
+        requestProfile: ((String) async throws -> (Data, URLResponse))? = nil
     ) {
         self.credentialPath = credentialPath
         self.resolver = resolver
         self.requestUsage = requestUsage
+        self.requestProfile = requestProfile
     }
 
     private static func requestUsage(_ accessToken: String) async throws -> (Data, URLResponse) {
         var request = URLRequest(url: URL(string: "https://api.anthropic.com/api/oauth/usage")!)
         request.httpMethod = "GET"
+        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        return try await URLSession.shared.data(for: request)
+    }
+
+    static func requestProfile(_ accessToken: String) async throws -> (Data, URLResponse) {
+        var request = URLRequest(url: URL(string: "https://api.anthropic.com/api/oauth/profile")!)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 15
         request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
         request.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -46,15 +61,54 @@ struct ClaudeUsageAdapter: UsageProviderAdapter {
         }
 
         try HTTPUsageResponseValidator.validate(response: response, data: data, provider: .claude)
+        let buckets = try Self.parseUsage(data: data)
+        let plan = await planInfo(accessToken: token)
 
         return [
             UsageAccount(
                 provider: .claude,
                 name: "Current Session",
                 source: .currentSession,
-                buckets: try Self.parseUsage(data: data)
+                claudePlan: plan,
+                buckets: buckets
             )
         ]
+    }
+
+    /// Plan metadata comes from the credential this fetch already read (no
+    /// extra Keychain access) and, when requested, the OAuth profile. A
+    /// profile failure never fails the usage fetch; nothing about the token
+    /// or the request is logged or kept.
+    private func planInfo(accessToken: String) async -> ClaudePlanInfo? {
+        let hint = await resolver.planHint(credentialPath: credentialPath, accessToken: accessToken)
+        var type = hint?.subscriptionType
+        var tier = hint?.rateLimitTier
+        if let requestProfile,
+           let result = try? await requestProfile(accessToken),
+           (result.1 as? HTTPURLResponse)?.statusCode == 200,
+           let profile = Self.parseProfile(data: result.0) {
+            type = profile.subscriptionType ?? type
+            tier = profile.rateLimitTier ?? tier
+        }
+        return ClaudePlanInfo.make(subscriptionType: type, rateLimitTier: tier, checkedAt: Date())
+    }
+
+    /// Reads only the plan fields of /api/oauth/profile. Names, e-mail
+    /// addresses and IDs in the same response are ignored.
+    static func parseProfile(data: Data) -> ClaudeCredentialPlanHint? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        let organization = root["organization"] as? [String: Any]
+        let account = root["account"] as? [String: Any]
+        var type = (organization?["organization_type"] as? String)
+            ?? (organization?["subscription_type"] as? String)
+        if let raw = type?.lowercased(), raw.hasPrefix("claude_") { type = String(raw.dropFirst("claude_".count)) }
+        if type == nil {
+            if account?["has_claude_max"] as? Bool == true { type = "max" }
+            else if account?["has_claude_pro"] as? Bool == true { type = "pro" }
+        }
+        let tier = (organization?["rate_limit_tier"] as? String) ?? (account?["rate_limit_tier"] as? String)
+        let hint = ClaudeCredentialPlanHint(subscriptionType: type, rateLimitTier: tier)
+        return hint.isEmpty ? nil : hint
     }
 
     static func parseUsage(data: Data) throws -> [UsageBucket] {
@@ -2089,6 +2143,26 @@ struct ClaudeCLIRefreshRunner {
     }
 }
 
+/// Non-secret plan fields of `claudeAiOauth`. Never carries the token.
+struct ClaudeCredentialPlanHint: Equatable, Sendable {
+    let subscriptionType: String?
+    let rateLimitTier: String?
+
+    var isEmpty: Bool {
+        (subscriptionType ?? "").isEmpty && (rateLimitTier ?? "").isEmpty
+    }
+
+    init(subscriptionType: String?, rateLimitTier: String?) {
+        self.subscriptionType = subscriptionType
+        self.rateLimitTier = rateLimitTier
+    }
+
+    init(oauth: [String: Any]) {
+        self.init(subscriptionType: oauth["subscriptionType"] as? String,
+                  rateLimitTier: oauth["rateLimitTier"] as? String)
+    }
+}
+
 actor ClaudeCredentialResolver {
     static let shared = ClaudeCredentialResolver(attemptDefaults: .standard)
     private static let cliAttemptTimesKey = "UsageDock.claudeCLIRefreshTimes.v1"
@@ -2103,6 +2177,9 @@ actor ClaudeCredentialResolver {
     private var needsRecovery: Set<String> = []
     private var rejectedTokens: [String: String] = [:]
     private var loggedOutFingerprints: [String: Set<String>] = [:]
+    /// Plan fields of the credential each token came from, kept with a hash of
+    /// that token so they can be matched without storing it again.
+    private var planHints: [String: (tokenHash: String, hint: ClaudeCredentialPlanHint)] = [:]
     private let records: (String?, Bool) -> [ClaudeCredentialStore.CredentialRecord]
     private let runCLI: (URL) async -> ClaudeCLIStatus
     private let now: () -> Date
@@ -2144,6 +2221,18 @@ actor ClaudeCredentialResolver {
         pending[key] = Pending(id: id, forceRefresh: forceRefresh, task: task)
         defer { if pending[key]?.id == id { pending[key] = nil } }
         return try await task.value
+    }
+
+    /// Plan fields from the credential that supplied `accessToken`, captured
+    /// when it was resolved. Reads nothing from disk or the Keychain.
+    func planHint(credentialPath: String? = nil, accessToken: String) -> ClaudeCredentialPlanHint? {
+        let key = ClaudeConfiguration.directory(credentialPath: credentialPath).path
+        guard let entry = planHints[key], entry.tokenHash == Self.tokenHash(accessToken) else { return nil }
+        return entry.hint
+    }
+
+    private static func tokenHash(_ token: String) -> String {
+        SHA256.hash(data: Data(token.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
     func credentialWasImported(credentialPath: String?) {
@@ -2219,6 +2308,7 @@ actor ClaudeCredentialResolver {
                   let oauth = object["claudeAiOauth"] as? [String: Any],
                   let token = oauth["accessToken"] as? String, !token.isEmpty,
                   token != rejected, !Self.isExpired(oauth["expiresAt"], now: now()) else { continue }
+            planHints[key] = (Self.tokenHash(token), ClaudeCredentialPlanHint(oauth: oauth))
             return token
         }
         return nil

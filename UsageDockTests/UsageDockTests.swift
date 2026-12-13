@@ -4248,7 +4248,7 @@ final class ClaudeUltraDisplayTests: XCTestCase {
         try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])
     }
 
-    /// The API may still report five_hour; parsing keeps it, the display hides it.
+    /// Legacy response shape with a 5h window (plans that have one).
     private func legacyBuckets() throws -> [UsageBucket] {
         try ClaudeUsageAdapter.parseUsage(data: jsonData([
             "five_hour": ["utilization": 53.0, "resets_at": "2026-11-12T03:00:00Z"],
@@ -4273,81 +4273,166 @@ final class ClaudeUltraDisplayTests: XCTestCase {
         ]))
     }
 
-    func testClaudeDisplayShowsOnlyFableThenWeeklyEvenWhenAPIReportsFiveHour() throws {
+    private func plan(_ type: String?, _ tier: String? = nil) -> ClaudePlanInfo? {
+        ClaudePlanInfo.make(subscriptionType: type, rateLimitTier: tier, checkedAt: now)
+    }
+
+    private func assertHoverFits(_ store: UsageStore, target: RailDisplayTarget, rows: Int, height: CGFloat,
+                                 file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(HoverDetailMetrics.height(rowCount: rows), height, file: file, line: line)
+        let content = ProviderDetailView(target: target, edge: .right, usageStore: store).content
+            .frame(width: 340)
+            .fixedSize(horizontal: false, vertical: true)
+        XCTAssertLessThanOrEqual(NSHostingView(rootView: content).fittingSize.height + 22,
+                                 HoverDetailMetrics.height(rowCount: rows) + 0.5, file: file, line: line)
+    }
+
+    func testClaudeDisplayShowsFiveHourThenFableThenWeeklyOnlyWhenAPIReportsFiveHour() throws {
         let fixtures = try [legacyBuckets(), limitsBuckets()]
         for buckets in fixtures {
             XCTAssertTrue(buckets.contains { $0.kind == .fiveHour })
-            let suiteName = "UsageDockTests.ClaudeUltraDisplay.\(UUID().uuidString)"
+            let suiteName = "UsageDockTests.ClaudeFiveHourDisplay.\(UUID().uuidString)"
             let defaults = UserDefaults(suiteName: suiteName)!
             defer { defaults.removePersistentDomain(forName: suiteName) }
             let store = UsageStore(defaults: defaults)
-            let account = UsageAccount(provider: .claude, name: "Claude Ultra", source: .profile, buckets: buckets)
+            var account = UsageAccount(provider: .claude, name: "Claude Max", source: .profile,
+                                       claudePlan: plan("max", "default_claude_max_5x"), buckets: buckets)
             store.accounts = [account]
             let target = RailDisplayTarget.account(id: account.id, provider: .claude)
 
+            // The response has 5h: 5h, fable, 1w everywhere, and 5h counts toward pressure.
             let summary = store.summary(for: target, now: now)
-            XCTAssertEqual(summary.aggregates.map(\.label), ["fable", "1w"])
-            XCTAssertEqual(summary.aggregates.map(\.kind), [.modelSpecific, .weekly])
-            XCTAssertEqual(summary.aggregates.map(\.resetsAt), [date("2026-11-17T01:00:00Z"), date("2026-11-18T01:00:00Z")])
-            // The hidden 5h (53%) must not leak into the provider pressure.
-            XCTAssertEqual(summary.pressurePercent ?? -1, 0.21, accuracy: 0.0001)
-            XCTAssertEqual(store.summary(for: .claude, now: now).aggregates.map(\.label), ["fable", "1w"])
+            XCTAssertEqual(summary.aggregates.map(\.label), ["5h", "fable", "1w"])
+            XCTAssertEqual(summary.aggregates.map(\.kind), [.fiveHour, .modelSpecific, .weekly])
+            XCTAssertEqual(summary.aggregates.map(\.resetsAt), [
+                date("2026-11-12T03:00:00Z"), date("2026-11-17T01:00:00Z"), date("2026-11-18T01:00:00Z")
+            ])
+            XCTAssertEqual(summary.pressurePercent ?? -1, 0.53, accuracy: 0.0001)
+            XCTAssertEqual(store.summary(for: .claude, now: now).aggregates.map(\.label), ["5h", "fable", "1w"])
             XCTAssertEqual(
                 store.summaries(now: now).first(where: { $0.provider == .claude })?.aggregates.map(\.label),
-                ["fable", "1w"]
+                ["5h", "fable", "1w"]
             )
+            XCTAssertEqual(store.railDisplayPercent(for: target, source: .automatic, now: now) ?? -1, 0.53, accuracy: 0.0001)
+            XCTAssertEqual(store.railResetDate(for: target, source: .automatic, now: now), date("2026-11-12T03:00:00Z"))
+            XCTAssertEqual(store.railDisplayPercent(for: target, source: .fiveHour, now: now) ?? -1, 0.53, accuracy: 0.0001)
+            // Three rows get the three-row hover height and fit inside it.
+            assertHoverFits(store, target: target, rows: summary.aggregates.count, height: 240)
+            XCTAssertEqual(store.accounts.first?.buckets.map(\.quotaID), buckets.map(\.quotaID))
+
+            // The same account after a response without 5h: fable, then 1w, as before.
+            account.buckets = buckets.filter { $0.kind != .fiveHour }
+            account.claudePlan = plan("ultra")
+            store.accounts = [account]
+            let without = store.summary(for: target, now: now)
+            XCTAssertEqual(without.aggregates.map(\.label), ["fable", "1w"])
+            XCTAssertEqual(without.pressurePercent ?? -1, 0.21, accuracy: 0.0001)
             XCTAssertEqual(store.railDisplayPercent(for: target, source: .automatic, now: now) ?? -1, 0.21, accuracy: 0.0001)
             XCTAssertEqual(store.railResetDate(for: target, source: .automatic, now: now), date("2026-11-18T01:00:00Z"))
-
-            // Two rows use the same compact hover height as Kimi and fit inside it.
-            XCTAssertEqual(HoverDetailMetrics.height(rowCount: summary.aggregates.count), 194)
-            let content = ProviderDetailView(target: target, edge: .right, usageStore: store).content
-                .frame(width: 340)
-                .fixedSize(horizontal: false, vertical: true)
-            XCTAssertLessThanOrEqual(NSHostingView(rootView: content).fittingSize.height + 22,
-                                     HoverDetailMetrics.height(rowCount: summary.aggregates.count) + 0.5)
-
-            // Stored data keeps every parsed window, including 5h.
-            XCTAssertEqual(store.accounts.first?.buckets.map(\.quotaID), buckets.map(\.quotaID))
+            assertHoverFits(store, target: target, rows: without.aggregates.count, height: 194)
         }
     }
 
-    func testClaudeFusionKeepsFableFirstWhenAccountsListWindowsDifferently() {
-        let suiteName = "UsageDockTests.ClaudeUltraFusion.\(UUID().uuidString)"
+    func testClaudeUltraHidesOnlyAnEmptyFiveHourWindow() throws {
+        let suiteName = "UsageDockTests.ClaudeUltraEmptyFiveHour.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let parsed = try legacyBuckets()
+        let emptyFiveHour = parsed.map { bucket -> UsageBucket in
+            guard bucket.kind == .fiveHour else { return bucket }
+            var empty = bucket
+            empty.percentUsed = 0
+            empty.resetsAt = nil
+            return empty
+        }
+        let store = UsageStore(defaults: defaults)
+        var account = UsageAccount(provider: .claude, name: "Claude Ultra", source: .profile,
+                                   claudePlan: plan("ultra"), buckets: emptyFiveHour)
+        store.accounts = [account]
+        let target = RailDisplayTarget.account(id: account.id, provider: .claude)
+
+        // Ultra + empty 5h (0%, no reset): hidden, so 5h choices use fable.
+        XCTAssertEqual(store.summary(for: target, now: now).aggregates.map(\.label), ["fable", "1w"])
+        XCTAssertFalse(ClaudeQuotaDisplay.hasFiveHour(account.buckets, plan: account.claudePlan))
+        XCTAssertEqual(store.railAggregate(for: target, source: .fiveHour, now: now)?.label, "fable")
+        // Stored data still keeps the parsed 5h window.
+        XCTAssertTrue(store.accounts[0].buckets.contains { $0.kind == .fiveHour })
+
+        // The same empty 5h on a non-Ultra plan, or with an unknown plan, is shown.
+        for other in [plan("max", "default_claude_max_5x"), plan("pro"), nil] {
+            account.claudePlan = other
+            store.accounts = [account]
+            XCTAssertEqual(store.summary(for: target, now: now).aggregates.map(\.label), ["5h", "fable", "1w"])
+        }
+
+        // Ultra with real 5h usage (percent or a reset time) is shown.
+        account.claudePlan = plan("max", "claude_ultra")
+        let usedVariants: [(percent: Double, reset: Date?)] = [(0.12, nil), (0, date("2026-11-12T03:00:00Z"))]
+        for (percent, reset) in usedVariants {
+            account.buckets = emptyFiveHour.map { bucket in
+                guard bucket.kind == .fiveHour else { return bucket }
+                var used = bucket
+                used.percentUsed = percent
+                used.resetsAt = reset
+                return used
+            }
+            store.accounts = [account]
+            let summary = store.summary(for: target, now: now)
+            XCTAssertEqual(summary.aggregates.map(\.label), ["5h", "fable", "1w"])
+            XCTAssertEqual(store.railAggregate(for: target, source: .fiveHour, now: now)?.kind, .fiveHour)
+        }
+
+        // A sign-in prompt clears the displayed values but must not hide a used 5h row.
+        store.recordRefreshFailure(UsageAdapterError.authenticationExpired("fixture"), for: account.id)
+        XCTAssertEqual(store.summary(for: target, now: now).aggregates.map(\.label), ["5h", "fable", "1w"])
+    }
+
+    func testClaudeFusionOrdersFiveHourFableWeeklyWhenAccountsListWindowsDifferently() {
+        let suiteName = "UsageDockTests.ClaudeFusion.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let store = UsageStore(defaults: defaults)
         store.accounts = [
-            UsageAccount(provider: .claude, name: "Older plan", source: .profile, buckets: [
-                UsageBucket(quotaID: "claude-five-hour", label: "5h", kind: .fiveHour, percentUsed: 0.9),
-                UsageBucket(quotaID: "claude-seven-day", label: "1w", kind: .weekly, percentUsed: 0.4)
-            ]),
-            UsageAccount(provider: .claude, name: "Ultra", source: .profile, buckets: [
+            UsageAccount(provider: .claude, name: "Ultra", source: .profile, claudePlan: plan("ultra"), buckets: [
                 UsageBucket(quotaID: "claude-seven-day", label: "1w", kind: .weekly, percentUsed: 0.2),
                 UsageBucket(quotaID: "claude-seven-day-fable", label: "Fable", kind: .modelSpecific,
-                            model: "Fable", percentUsed: 0.1)
+                            model: "Fable", percentUsed: 0.1),
+                // Empty Ultra 5h: neither shown nor averaged into the fused 5h.
+                UsageBucket(quotaID: "claude-five-hour", label: "5h", kind: .fiveHour, percentUsed: 0)
+            ]),
+            UsageAccount(provider: .claude, name: "Max", source: .profile, claudePlan: plan("max", "default_claude_max_5x"), buckets: [
+                UsageBucket(quotaID: "claude-seven-day", label: "1w", kind: .weekly, percentUsed: 0.4),
+                UsageBucket(quotaID: "claude-five-hour", label: "5h", kind: .fiveHour, percentUsed: 0.9)
             ])
         ]
         store.setFusionEnabled(true, for: .claude)
 
         let summary = store.summary(for: .provider(.claude), now: now)
-        XCTAssertEqual(summary.aggregates.map(\.label), ["fable", "1w"])
-        XCTAssertEqual(summary.aggregates.map(\.accountCount), [1, 2])
-        XCTAssertEqual(summary.pressurePercent ?? -1, 0.3, accuracy: 0.0001)
+        XCTAssertEqual(summary.aggregates.map(\.label), ["5h", "fable", "1w"])
+        XCTAssertEqual(summary.aggregates.map(\.accountCount), [1, 1, 2])
+        XCTAssertEqual(summary.aggregates.first?.percentUsed ?? -1, 0.9, accuracy: 0.0001)
+        XCTAssertEqual(summary.pressurePercent ?? -1, 0.9, accuracy: 0.0001)
         XCTAssertEqual(store.railTargets(), [.provider(.claude)])
+
+        // Without any 5h in the fused accounts: fable, then 1w.
+        store.accounts[1].buckets.removeAll { $0.kind == .fiveHour }
+        let without = store.summary(for: .provider(.claude), now: now)
+        XCTAssertEqual(without.aggregates.map(\.label), ["fable", "1w"])
+        XCTAssertEqual(without.pressurePercent ?? -1, 0.3, accuracy: 0.0001)
     }
 
-    func testClaudeFiveHourRailSourceFallsBackToFableThenWeeklyThenAuto() throws {
-        let suiteName = "UsageDockTests.ClaudeUltraRail.\(UUID().uuidString)"
+    func testClaudeFiveHourRailSourceUsesFiveHourAndFallsBackToFableThenWeeklyThenAuto() throws {
+        let suiteName = "UsageDockTests.ClaudeFiveHourRail.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suiteName)!
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let buckets = try legacyBuckets()
         let fiveHourID = try XCTUnwrap(buckets.first(where: { $0.kind == .fiveHour })?.quotaID)
         let weeklyID = try XCTUnwrap(buckets.first(where: { $0.kind == .weekly })?.quotaID)
         let fableID = try XCTUnwrap(buckets.first(where: { $0.model == "Fable" })?.quotaID)
+        XCTAssertEqual(fiveHourID, "claude-five-hour")
         var account = UsageAccount(
             provider: .claude,
-            name: "Claude Ultra",
+            name: "Claude",
             source: .profile,
             railTimeSource: .fiveHour,
             buckets: buckets
@@ -4357,9 +4442,36 @@ final class ClaudeUltraDisplayTests: XCTestCase {
         store.railPercentSource = .fiveHour
         let target = RailDisplayTarget.account(id: account.id, provider: .claude)
 
-        // Global and per-account 5h choices, by window or by name, use fable.
+        // With 5h in the response, global and per-account 5h choices use 5h.
         XCTAssertEqual(store.railPercentSource(for: target), .fiveHour)
         XCTAssertEqual(store.railTimeSource(for: target), .fiveHour)
+        for source in [RailQuotaSource.fiveHour, .bucket(quotaID: fiveHourID)] {
+            let aggregate = try XCTUnwrap(store.railAggregate(for: target, source: source, now: now))
+            XCTAssertEqual(aggregate.quotaID, fiveHourID)
+            XCTAssertEqual(aggregate.label, "5h")
+            XCTAssertEqual(store.railDisplayPercent(for: target, source: source, now: now) ?? -1, 0.53, accuracy: 0.0001)
+            XCTAssertEqual(store.railResetDate(for: target, source: source, now: now), date("2026-11-12T03:00:00Z"))
+        }
+        store.presentationMode = .remaining
+        XCTAssertEqual(store.railDisplayPercent(for: target, source: .fiveHour, now: now) ?? -1, 0.47, accuracy: 0.0001)
+        store.presentationMode = .used
+        XCTAssertEqual(store.railAggregate(for: target, source: .weekly, now: now)?.quotaID, weeklyID)
+        XCTAssertEqual(store.railAggregate(for: target, source: .bucket(quotaID: fableID), now: now)?.quotaID, fableID)
+
+        // A 5h row the user hid shows no value, like any other hidden quota.
+        account.buckets = buckets.map { bucket in
+            var copy = bucket
+            copy.isEnabled = bucket.kind != .fiveHour
+            return copy
+        }
+        store.accounts = [account]
+        XCTAssertNil(store.railAggregate(for: target, source: .fiveHour, now: now))
+        XCTAssertNil(store.railDisplayPercent(for: target, source: .fiveHour, now: now))
+
+        // The response no longer has 5h (for example after an upgrade): 5h choices,
+        // including one pinned to the vanished 5h quota ID, use fable.
+        account.buckets = buckets.filter { $0.kind != .fiveHour }
+        store.accounts = [account]
         for source in [RailQuotaSource.fiveHour, .bucket(quotaID: fiveHourID)] {
             let aggregate = try XCTUnwrap(store.railAggregate(for: target, source: source, now: now))
             XCTAssertEqual(aggregate.quotaID, fableID)
@@ -4369,14 +4481,11 @@ final class ClaudeUltraDisplayTests: XCTestCase {
         }
         XCTAssertEqual(store.railResetDate(for: target, source: store.railTimeSource(for: target), now: now),
                        date("2026-11-17T01:00:00Z"))
-        store.presentationMode = .remaining
-        XCTAssertEqual(store.railDisplayPercent(for: target, source: .fiveHour, now: now) ?? -1, 0.93, accuracy: 0.0001)
-        store.presentationMode = .used
-        XCTAssertEqual(store.railAggregate(for: target, source: .weekly, now: now)?.quotaID, weeklyID)
-        XCTAssertEqual(store.railAggregate(for: target, source: .bucket(quotaID: fableID), now: now)?.quotaID, fableID)
+        // A missing non-5h quota stays selected (no value) until it returns.
+        XCTAssertNil(store.railAggregate(for: target, source: .bucket(quotaID: "claude-seven-day-opus"), now: now))
 
         // Without fable (hidden here), 5h falls back to 1w.
-        account.buckets = buckets.map { bucket in
+        account.buckets = buckets.filter { $0.kind != .fiveHour }.map { bucket in
             var copy = bucket
             copy.isEnabled = bucket.quotaID != fableID
             return copy
@@ -4386,8 +4495,9 @@ final class ClaudeUltraDisplayTests: XCTestCase {
         XCTAssertEqual(store.railDisplayPercent(for: target, source: .fiveHour, now: now) ?? -1, 0.21, accuracy: 0.0001)
         XCTAssertEqual(store.railResetDate(for: target, source: .fiveHour, now: now), date("2026-11-18T01:00:00Z"))
 
-        // With neither, it behaves like Auto and never shows the hidden 5h value.
-        account.buckets = buckets.filter { $0.kind == .fiveHour }
+        // With neither (only an empty Ultra 5h), it behaves like Auto and shows no hidden value.
+        account.claudePlan = plan("ultra")
+        account.buckets = [UsageBucket(quotaID: fiveHourID, label: "5h", kind: .fiveHour, percentUsed: 0)]
         store.accounts = [account]
         XCTAssertNil(store.railAggregate(for: target, source: .fiveHour, now: now))
         XCTAssertEqual(store.railDisplayPercent(for: target, source: .fiveHour, now: now),
@@ -4396,16 +4506,145 @@ final class ClaudeUltraDisplayTests: XCTestCase {
         XCTAssertNil(store.railResetDate(for: target, source: .fiveHour, now: now))
     }
 
-    func testClaudeQuotaOptionsOfferFableAndWeeklyButNotFiveHour() throws {
+    func testClaudeQuotaOptionsOfferFiveHourOnlyWhenTheResponseHasIt() throws {
         let buckets = try legacyBuckets()
         let fiveHourID = try XCTUnwrap(buckets.first(where: { $0.kind == .fiveHour })?.quotaID)
         let weeklyID = try XCTUnwrap(buckets.first(where: { $0.kind == .weekly })?.quotaID)
         let fableID = try XCTUnwrap(buckets.first(where: { $0.model == "Fable" })?.quotaID)
 
-        let options = RailQuotaSource.options(buckets: buckets, selection: nil, allowNone: true, provider: .claude)
-        XCTAssertEqual(options, [.none, .automatic, .weekly, .bucket(quotaID: fableID), .bucket(quotaID: weeklyID)])
-        XCTAssertFalse(options.contains(.fiveHour))
-        XCTAssertFalse(options.contains(.bucket(quotaID: fiveHourID)))
+        let withFiveHour = RailQuotaSource.options(buckets: buckets, selection: nil, allowNone: true, provider: .claude,
+                                                   claudePlan: plan("max", "default_claude_max_20x"))
+        XCTAssertEqual(withFiveHour, [
+            .none, .automatic, .fiveHour, .weekly,
+            .bucket(quotaID: fiveHourID), .bucket(quotaID: fableID), .bucket(quotaID: weeklyID)
+        ])
+
+        let withoutFiveHour = RailQuotaSource.options(buckets: buckets.filter { $0.kind != .fiveHour }, selection: nil,
+                                                      allowNone: true, provider: .claude, claudePlan: plan("ultra"))
+        XCTAssertEqual(withoutFiveHour, [.none, .automatic, .weekly, .bucket(quotaID: fableID), .bucket(quotaID: weeklyID)])
+
+        // Ultra with an empty 5h offers the same as no 5h; with real usage it offers 5h.
+        let emptyFiveHour = buckets.map { bucket -> UsageBucket in
+            guard bucket.kind == .fiveHour else { return bucket }
+            var empty = bucket
+            empty.percentUsed = 0
+            empty.resetsAt = nil
+            return empty
+        }
+        XCTAssertEqual(RailQuotaSource.options(buckets: emptyFiveHour, selection: nil, allowNone: true, provider: .claude,
+                                               claudePlan: plan("ultra")), withoutFiveHour)
+        XCTAssertEqual(RailQuotaSource.options(buckets: buckets, selection: nil, allowNone: true, provider: .claude,
+                                               claudePlan: plan("ultra")), withFiveHour)
+        // A saved 5h selection stays listed while 5h is absent.
+        XCTAssertEqual(RailQuotaSource.options(buckets: buckets.filter { $0.kind != .fiveHour }, selection: .fiveHour,
+                                               allowNone: false, provider: .claude).last, .fiveHour)
+    }
+
+    func testClaudeFiveHourFollowsPlanChangesAcrossRefreshes() async throws {
+        final class Script {
+            var date: Date
+            var buckets: [UsageBucket] = []
+            var plan: ClaudePlanInfo?
+            init(date: Date) { self.date = date }
+        }
+        let suiteName = "UsageDockTests.ClaudePlanChange.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let parsed = try legacyBuckets()
+        let script = Script(date: now)
+        let store = UsageStore(defaults: defaults, now: { script.date }, usageFetcher: { account in
+            UsageAccount(provider: .claude, name: account.name, claudePlan: script.plan, buckets: script.buckets)
+        })
+        let account = UsageAccount(provider: .claude, name: "Claude", source: .profile, buckets: [])
+        store.accounts = [account]
+        let target = RailDisplayTarget.account(id: account.id, provider: .claude)
+
+        func refresh(buckets: [UsageBucket], plan: ClaudePlanInfo?) async {
+            script.buckets = buckets
+            script.plan = plan
+            script.date.addTimeInterval(10 * 60)
+            await store.refreshProvider(.claude)
+        }
+        func persisted() throws -> UsageAccount {
+            let data = try XCTUnwrap(defaults.data(forKey: "UsageDock.accounts.v3"))
+            return try XCTUnwrap(JSONDecoder().decode([UsageAccount].self, from: data).first)
+        }
+
+        // Max 5x reports 5h.
+        await refresh(buckets: parsed, plan: plan("max", "default_claude_max_5x"))
+        XCTAssertEqual(store.summary(for: target, now: now).aggregates.map(\.label), ["5h", "fable", "1w"])
+        XCTAssertEqual(store.accounts[0].claudePlan?.displayName, "Max 5x")
+        XCTAssertEqual(store.accounts[0].claudePlan?.checkedAt, script.date)
+        XCTAssertTrue(try persisted().buckets.contains { $0.kind == .fiveHour })
+
+        // Upgrade: the response drops 5h, so the row and the stored window go away.
+        await refresh(buckets: parsed.filter { $0.kind != .fiveHour }, plan: plan("ultra"))
+        XCTAssertEqual(store.summary(for: target, now: now).aggregates.map(\.label), ["fable", "1w"])
+        XCTAssertFalse(store.accounts[0].buckets.contains { $0.kind == .fiveHour })
+        XCTAssertFalse(try persisted().buckets.contains { $0.kind == .fiveHour })
+        XCTAssertEqual(try persisted().claudePlan?.displayName, "Ultra")
+        XCTAssertEqual(store.railAggregate(for: target, source: .fiveHour, now: now)?.label, "fable")
+
+        // Downgrade: 5h is back on the next fetch, even if the token still says Ultra.
+        await refresh(buckets: parsed, plan: plan("ultra"))
+        XCTAssertEqual(store.summary(for: target, now: now).aggregates.map(\.label), ["5h", "fable", "1w"])
+        XCTAssertEqual(store.railAggregate(for: target, source: .fiveHour, now: now)?.label, "5h")
+        XCTAssertTrue(try persisted().buckets.contains { $0.kind == .fiveHour })
+
+        await refresh(buckets: parsed, plan: plan("pro"))
+        XCTAssertEqual(try persisted().claudePlan?.displayName, "Pro")
+
+        // A fetch without plan metadata keeps the last known plan; 5h still follows the response.
+        await refresh(buckets: parsed.filter { $0.kind != .fiveHour }, plan: nil)
+        XCTAssertEqual(store.accounts[0].claudePlan?.displayName, "Pro")
+        XCTAssertEqual(store.summary(for: target, now: now).aggregates.map(\.label), ["fable", "1w"])
+    }
+
+    func testClaudeProfileIsRequestedAfterSignInAndAtMostHourly() async throws {
+        final class Clock { var date: Date; init(_ date: Date) { self.date = date } }
+        let suiteName = "UsageDockTests.ClaudeProfileCadence.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let clock = Clock(now)
+        var failure: Error?
+        let store = UsageStore(defaults: defaults, now: { clock.date }, usageFetcher: { account in
+            if let failure { throw failure }
+            var fetched = account
+            fetched.claudePlan = ClaudePlanInfo.make(subscriptionType: "max", rateLimitTier: nil, checkedAt: clock.date)
+            return fetched
+        })
+        let account = UsageAccount(provider: .claude, name: "Claude", source: .profile, buckets: [])
+        store.accounts = [account]
+
+        // A new account asks on its first fetch.
+        XCTAssertTrue(store.shouldRequestClaudeProfile(for: store.accounts[0]))
+        await store.refreshProvider(.claude)
+        XCTAssertEqual(store.accounts[0].claudePlan?.profileCheckedAt, clock.date)
+        XCTAssertFalse(store.shouldRequestClaudeProfile(for: store.accounts[0]))
+        clock.date.addTimeInterval(59 * 60)
+        XCTAssertFalse(store.shouldRequestClaudeProfile(for: store.accounts[0]))
+        clock.date.addTimeInterval(2 * 60)
+        XCTAssertTrue(store.shouldRequestClaudeProfile(for: store.accounts[0]))
+
+        // The saved check time survives a relaunch.
+        await store.refreshProvider(.claude)
+        let relaunched = UsageStore(defaults: defaults, now: { clock.date }, usageFetcher: { $0 })
+        XCTAssertFalse(relaunched.shouldRequestClaudeProfile(for: relaunched.accounts[0]))
+
+        // After the login expired, the first fetch after signing in asks again.
+        failure = UsageAdapterError.authenticationExpired("fixture")
+        clock.date.addTimeInterval(10 * 60)
+        await store.refreshProvider(.claude)
+        XCTAssertTrue(store.isClaudeAuthenticationFailed(store.accounts[0]))
+        XCTAssertTrue(store.shouldRequestClaudeProfile(for: store.accounts[0]))
+        failure = nil
+        clock.date.addTimeInterval(60)
+        await store.refreshProvider(.claude)
+        XCTAssertEqual(store.accounts[0].claudePlan?.profileCheckedAt, clock.date)
+        XCTAssertFalse(store.shouldRequestClaudeProfile(for: store.accounts[0]))
+
+        // Other providers never ask.
+        XCTAssertFalse(store.shouldRequestClaudeProfile(for: UsageAccount(provider: .codex, name: "Codex", buckets: [])))
     }
 
     func testKimiAndCodexKeepFiveHourRowsOrderAndRailSource() throws {
@@ -4453,6 +4692,203 @@ final class ClaudeUltraDisplayTests: XCTestCase {
             XCTAssertTrue(options.contains(.fiveHour))
             XCTAssertTrue(options.contains(.bucket(quotaID: item.fiveHourID)))
         }
+    }
+}
+
+final class ClaudePlanInfoTests: XCTestCase {
+    private let checkedAt = Date(timeIntervalSince1970: 1_794_441_600)
+    private let endpoint = URL(string: "https://fixture.invalid/oauth")!
+
+    func testDisplayNameFromSubscriptionTypeAndRateLimitTier() {
+        let cases: [(String?, String?, String?)] = [
+            ("pro", nil, "Pro"),
+            ("pro", "default_claude_ai", "Pro"),
+            ("max", "default_claude_max_5x", "Max 5x"),
+            ("max", "default_claude_max_20x", "Max 20x"),
+            (nil, "default_claude_max_20x", "Max 20x"),
+            ("max", nil, "Max"),
+            ("ultra", nil, "Ultra"),
+            ("max", "default_claude_ultra", "Ultra"),
+            ("claude_max", nil, "Max"),
+            ("team", nil, "Team"),
+            ("claude_enterprise", nil, "Enterprise"),
+            ("some_new_plan", nil, "Some New Plan"),
+            (nil, nil, nil),
+            ("", "  ", nil),
+            (nil, "default_claude_ai", nil)
+        ]
+        for (type, tier, expected) in cases {
+            XCTAssertEqual(ClaudePlanInfo.displayName(subscriptionType: type, rateLimitTier: tier), expected,
+                           "\(type ?? "nil") / \(tier ?? "nil")")
+            XCTAssertEqual(ClaudePlanInfo.make(subscriptionType: type, rateLimitTier: tier, checkedAt: checkedAt)?.displayName,
+                           expected)
+        }
+        let max = ClaudePlanInfo.make(subscriptionType: " max ", rateLimitTier: "default_claude_max_5x", checkedAt: checkedAt)
+        XCTAssertEqual(max?.subscriptionType, "max")
+        XCTAssertEqual(max?.rateLimitTier, "default_claude_max_5x")
+        XCTAssertEqual(max?.checkedAt, checkedAt)
+        XCTAssertNil(max?.profileCheckedAt)
+        XCTAssertEqual(max?.isUltra, false)
+        XCTAssertEqual(ClaudePlanInfo.make(subscriptionType: "ultra", rateLimitTier: nil, checkedAt: checkedAt)?.isUltra, true)
+        XCTAssertEqual(ClaudePlanInfo.make(subscriptionType: "max", rateLimitTier: "claude_ultra", checkedAt: checkedAt)?.isUltra, true)
+    }
+
+    func testAccountsSavedBeforePlanInfoStillDecode() throws {
+        let id = UUID()
+        let legacy: [[String: Any]] = [[
+            "id": id.uuidString, "provider": "claude", "name": "Old", "isEnabled": true, "source": "profile",
+            "buckets": [["id": UUID().uuidString, "quotaID": "claude-seven-day", "label": "1w", "kind": "weekly",
+                         "percentUsed": 0.2, "isEnabled": true]]
+        ]]
+        let data = try JSONSerialization.data(withJSONObject: legacy)
+        let decoded = try JSONDecoder().decode([UsageAccount].self, from: data)
+        XCTAssertEqual(decoded.first?.id, id)
+        XCTAssertNil(decoded.first?.claudePlan)
+
+        // Partial or malformed plan values decode with defaults instead of failing the list.
+        var partial = legacy
+        partial[0]["claudePlan"] = ["displayName": "Max 5x", "checkedAt": "not-a-date", "rateLimitTier": 5]
+        let partialDecoded = try JSONDecoder().decode([UsageAccount].self, from: JSONSerialization.data(withJSONObject: partial))
+        XCTAssertEqual(partialDecoded.first?.claudePlan?.displayName, "Max 5x")
+        XCTAssertNil(partialDecoded.first?.claudePlan?.rateLimitTier)
+        XCTAssertEqual(partialDecoded.first?.claudePlan?.checkedAt, .distantPast)
+
+        // Round trip keeps every field.
+        var account = try XCTUnwrap(decoded.first)
+        account.claudePlan = ClaudePlanInfo(subscriptionType: "max", rateLimitTier: "default_claude_max_20x",
+                                            displayName: "Max 20x", checkedAt: checkedAt, profileCheckedAt: checkedAt)
+        let roundTrip = try JSONDecoder().decode(UsageAccount.self, from: JSONEncoder().encode(account))
+        XCTAssertEqual(roundTrip, account)
+    }
+
+    @MainActor
+    func testStoreLoadsAccountsSavedBeforePlanInfo() throws {
+        let suite = "UsageDockTests.ClaudePlanLegacy.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let legacy: [[String: Any]] = [[
+            "id": UUID().uuidString, "provider": "claude", "name": "Old", "isEnabled": true, "source": "profile",
+            "buckets": []
+        ]]
+        defaults.set(try JSONSerialization.data(withJSONObject: legacy), forKey: "UsageDock.accounts.v3")
+        let store = UsageStore(defaults: defaults)
+        XCTAssertEqual(store.accounts.map(\.name), ["Old"])
+        XCTAssertNil(store.accounts.first?.claudePlan)
+    }
+
+    func testProfileParserReadsOnlyPlanFields() throws {
+        let body = try JSONSerialization.data(withJSONObject: [
+            "account": ["uuid": "fixture-account", "email": "fixture@example.invalid", "has_claude_max": true],
+            "organization": ["uuid": "fixture-org", "name": "Fixture", "organization_type": "claude_max",
+                             "rate_limit_tier": "default_claude_max_20x"]
+        ])
+        let hint = try XCTUnwrap(ClaudeUsageAdapter.parseProfile(data: body))
+        XCTAssertEqual(hint, ClaudeCredentialPlanHint(subscriptionType: "max", rateLimitTier: "default_claude_max_20x"))
+
+        let flagsOnly = try JSONSerialization.data(withJSONObject: ["account": ["has_claude_pro": true]])
+        XCTAssertEqual(ClaudeUsageAdapter.parseProfile(data: flagsOnly)?.subscriptionType, "pro")
+        XCTAssertNil(ClaudeUsageAdapter.parseProfile(data: Data("not json".utf8)))
+        XCTAssertNil(ClaudeUsageAdapter.parseProfile(data: Data("{}".utf8)))
+    }
+
+    private func resolver(subscriptionType: String?, rateLimitTier: String?) throws -> ClaudeCredentialResolver {
+        var oauth: [String: Any] = ["accessToken": "fixture-access", "expiresAt": 20_000.0]
+        if let subscriptionType { oauth["subscriptionType"] = subscriptionType }
+        if let rateLimitTier { oauth["rateLimitTier"] = rateLimitTier }
+        let data = try JSONSerialization.data(withJSONObject: ["claudeAiOauth": oauth])
+        let record = ClaudeCredentialStore.CredentialRecord(
+            data: data, target: .init(account: "fixture", sourceFingerprint: UUID().uuidString)
+        )
+        return ClaudeCredentialResolver(records: { _, _ in [record] }, runCLI: { _ in .unavailable },
+                                        now: { Date(timeIntervalSince1970: 10_000) })
+    }
+
+    private func usageResponse(_ token: String) -> (Data, URLResponse) {
+        (Data(#"{"five_hour":{"utilization":40},"seven_day":{"utilization":10}}"#.utf8),
+         HTTPURLResponse(url: endpoint, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+    }
+
+    func testAdapterTakesPlanFromTheCredentialItAlreadyRead() async throws {
+        var reads = 0
+        let base = try resolver(subscriptionType: "max", rateLimitTier: "default_claude_max_5x")
+        let adapter = ClaudeUsageAdapter(resolver: base, requestUsage: { token in
+            reads += 1
+            return self.usageResponse(token)
+        })
+        let fetched = try await adapter.fetchAccounts()
+        let account = try XCTUnwrap(fetched.first)
+        XCTAssertEqual(reads, 1)
+        XCTAssertEqual(account.claudePlan?.displayName, "Max 5x")
+        XCTAssertEqual(account.claudePlan?.subscriptionType, "max")
+        XCTAssertEqual(account.buckets.map(\.kind), [.fiveHour, .weekly])
+        // Plan data never carries the token.
+        let encoded = String(decoding: try JSONEncoder().encode(account), as: UTF8.self)
+        XCTAssertFalse(encoded.contains("fixture-access"))
+        let hint = await base.planHint(accessToken: "fixture-access")
+        XCTAssertEqual(hint?.rateLimitTier, "default_claude_max_5x")
+        let other = await base.planHint(accessToken: "another-token")
+        XCTAssertNil(other)
+    }
+
+    func testProfileOverridesCredentialPlanAndFailuresFallBack() async throws {
+        let profileBody = try JSONSerialization.data(withJSONObject: [
+            "organization": ["organization_type": "claude_max", "rate_limit_tier": "default_claude_max_20x"]
+        ])
+        let ok = (profileBody, HTTPURLResponse(url: endpoint, statusCode: 200, httpVersion: nil, headerFields: nil)! as URLResponse)
+        let serverError = (Data("{}".utf8), HTTPURLResponse(url: endpoint, statusCode: 500, httpVersion: nil, headerFields: nil)! as URLResponse)
+        let garbage = (Data("<html>".utf8), HTTPURLResponse(url: endpoint, statusCode: 200, httpVersion: nil, headerFields: nil)! as URLResponse)
+
+        let scenarios: [(result: Result<(Data, URLResponse), Error>, expected: String)] = [
+            (.success(ok), "Max 20x"),
+            (.success(serverError), "Pro"),
+            (.success(garbage), "Pro"),
+            (.failure(URLError(.notConnectedToInternet)), "Pro")
+        ]
+        for scenario in scenarios {
+            var profileTokens: [String] = []
+            let adapter = ClaudeUsageAdapter(
+                resolver: try resolver(subscriptionType: "pro", rateLimitTier: nil),
+                requestUsage: { self.usageResponse($0) },
+                requestProfile: { token in
+                    profileTokens.append(token)
+                    return try scenario.result.get()
+                }
+            )
+            // A profile failure never fails the usage fetch.
+            let fetched = try await adapter.fetchAccounts()
+            let account = try XCTUnwrap(fetched.first)
+            XCTAssertEqual(profileTokens, ["fixture-access"])
+            XCTAssertEqual(account.claudePlan?.displayName, scenario.expected)
+            XCTAssertEqual(account.buckets.count, 2)
+        }
+
+        // No credential metadata and no profile: no plan, usage still works.
+        let bare = ClaudeUsageAdapter(
+            resolver: try resolver(subscriptionType: nil, rateLimitTier: nil),
+            requestUsage: { self.usageResponse($0) },
+            requestProfile: { _ in throw URLError(.timedOut) }
+        )
+        let bareFetched = try await bare.fetchAccounts()
+        let account = try XCTUnwrap(bareFetched.first)
+        XCTAssertNil(account.claudePlan)
+        XCTAssertEqual(account.buckets.count, 2)
+    }
+
+    func testUsageFailureSkipsTheProfileRequest() async throws {
+        var profileCalls = 0
+        let adapter = ClaudeUsageAdapter(
+            resolver: try resolver(subscriptionType: "max", rateLimitTier: nil),
+            requestUsage: { _ in
+                (Data(), HTTPURLResponse(url: self.endpoint, statusCode: 429, httpVersion: nil,
+                                         headerFields: ["Retry-After": "60"])!)
+            },
+            requestProfile: { _ in
+                profileCalls += 1
+                throw URLError(.cancelled)
+            }
+        )
+        do { _ = try await adapter.fetchAccounts(); XCTFail("Expected rate limit") } catch {}
+        XCTAssertEqual(profileCalls, 0)
     }
 }
 

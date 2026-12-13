@@ -1742,6 +1742,13 @@ struct AccountEditor: View {
             }
             .padding(.leading, 30)
 
+            if let claudePlanText {
+                claudePlanText
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, 30)
+            }
+
             if let keychainCheckMessage {
                 Text(keychainCheckMessage)
                     .font(.caption)
@@ -1865,7 +1872,8 @@ struct AccountEditor: View {
                     buckets: account.buckets,
                     selection: selection.wrappedValue,
                     allowNone: allowNone,
-                    provider: account.provider
+                    provider: account.provider,
+                    claudePlan: account.claudePlan
                 )) { source in
                     accountQuotaLabel(source).tag(Optional<RailQuotaSource>.some(source))
                 }
@@ -1886,14 +1894,28 @@ struct AccountEditor: View {
         return bucket.isEnabled ? label : Text("\(label) (hidden)")
     }
 
-    /// Claude rows match its display: fable, then 1w, without 5h (see ClaudeQuotaDisplay).
+    /// Claude rows match its display: 5h when reported, then fable and 1w (see ClaudeQuotaDisplay).
     private var quotaRows: [Binding<UsageBucket>] {
         let rows = Array($account.buckets)
         if account.provider == .antigravity {
             return AntigravityQuotaDisplay.ordered(rows, quotaID: \.wrappedValue.quotaID)
         }
         guard account.provider == .claude else { return rows }
-        return ClaudeQuotaDisplay.ordered(rows, kind: \.wrappedValue.kind, model: \.wrappedValue.model)
+        let plan = account.claudePlan
+        return ClaudeQuotaDisplay.ordered(rows, kind: \.wrappedValue.kind, model: \.wrappedValue.model) {
+            ClaudeQuotaDisplay.hidesFiveHour($0.wrappedValue, plan: plan)
+        }
+    }
+
+    /// One line under a fetched Claude account: its plan (reference only) and
+    /// whether the latest response has a 5h window.
+    private var claudePlanText: Text? {
+        guard account.provider == .claude, !account.buckets.isEmpty else { return nil }
+        let hasFiveHour = ClaudeQuotaDisplay.hasFiveHour(account.buckets, plan: account.claudePlan)
+        guard let name = account.claudePlan?.displayName, !name.isEmpty else {
+            return hasFiveHour ? Text("5h window") : Text("No 5h window")
+        }
+        return hasFiveHour ? Text("Plan: \(name) · 5h window") : Text("Plan: \(name) · No 5h window")
     }
 
     private var hasFixedQuotaOrder: Bool {
