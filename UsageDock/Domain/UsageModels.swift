@@ -289,7 +289,7 @@ enum RailQuotaSource: RawRepresentable, Codable, CaseIterable, Hashable, Identif
         var buckets = buckets
         if provider == .claude {
             // Claude offers 5h only while its latest response has a shown 5h
-            // window, then 5h, fable and 1w quotas (see ClaudeQuotaDisplay).
+            // window, then 5h, 1w and fable quotas (see ClaudeQuotaDisplay).
             buckets = ClaudeQuotaDisplay.shownBuckets(buckets, plan: claudePlan)
             if !buckets.contains(where: { $0.kind == .fiveHour }) {
                 options.removeAll { $0 == .fiveHour }
@@ -320,8 +320,8 @@ enum RailQuotaSource: RawRepresentable, Codable, CaseIterable, Hashable, Identif
     }
 }
 
-/// Claude shows its 5h window, its Fable weekly window (as "fable") and the
-/// general 1w window, in that order. Other model-specific windows stay hidden.
+/// Claude shows its 5h window, the general 1w window and its Fable weekly
+/// window (as "fable"), in that order. Other model-specific windows stay hidden.
 ///
 /// Whether 5h is shown is decided from the latest usage response, never from
 /// the plan: a plan with a 5h limit reports it, a plan without one does not,
@@ -331,16 +331,16 @@ enum RailQuotaSource: RawRepresentable, Codable, CaseIterable, Hashable, Identif
 /// empty (0% and no reset time). A 5h window with real usage is always shown.
 /// Parsed and stored buckets stay untouched.
 enum ClaudeQuotaDisplay {
-    /// 0 = 5h, 1 = fable, 2 = 1w, nil = not shown for Claude.
+    /// 0 = 5h, 1 = 1w, 2 = fable, nil = not shown for Claude.
     static func position(kind: UsageWindowKind, model: String?) -> Int? {
         if kind == .fiveHour { return 0 }
-        if kind == .modelSpecific, model?.lowercased().contains("fable") == true { return 1 }
-        if kind == .weekly { return 2 }
+        if kind == .weekly { return 1 }
+        if kind == .modelSpecific, model?.lowercased().contains("fable") == true { return 2 }
         return nil
     }
 
     static func label(_ label: String, kind: UsageWindowKind, model: String?) -> String {
-        position(kind: kind, model: model) == 1 ? "fable" : label
+        position(kind: kind, model: model) == 2 ? "fable" : label
     }
 
     /// True only for the Ultra exception above. Uses the stored bucket, not a
@@ -376,6 +376,38 @@ enum ClaudeQuotaDisplay {
     /// reported fall back like the 5h choice instead of going blank.
     static func isFiveHourQuotaID(_ quotaID: String) -> Bool {
         quotaID == "claude-five-hour" || quotaID.hasPrefix("claude-session")
+    }
+}
+
+/// The one supplementary line under a Claude account in Settings. Plan name
+/// and 5h are joined with a half-width middle dot (" · "). With no known plan
+/// name the line only says that 5h exists, and is omitted when there is no 5h.
+enum ClaudePlanLine: Equatable {
+    case plan(String, hasFiveHour: Bool)
+    case fiveHourOnly
+
+    init?(planName: String?, hasFiveHour: Bool) {
+        if let planName, !planName.isEmpty {
+            self = .plan(planName, hasFiveHour: hasFiveHour)
+        } else if hasFiveHour {
+            self = .fiveHourOnly
+        } else {
+            return nil
+        }
+    }
+
+    /// English source text with `%@` for the plan name; also the Localizable.strings key.
+    var formatKey: String {
+        switch self {
+        case .plan(_, hasFiveHour: let hasFiveHour): hasFiveHour ? "Plan: %@ · 5h window" : "Plan: %@ · No 5h window"
+        case .fiveHourOnly: "5h window"
+        }
+    }
+
+    func localized(_ language: UsageDockLanguage) -> String {
+        let format = language.localized(formatKey)
+        guard case .plan(let name, _) = self else { return format }
+        return String(format: format, name)
     }
 }
 

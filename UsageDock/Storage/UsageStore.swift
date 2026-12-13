@@ -893,10 +893,11 @@ final class UsageStore: ObservableObject {
     }
 
     /// Claude shows 5h only while the latest response reports it (and only
-    /// 5h, fable and 1w at all). A rail slot set to 5h while there is no 5h,
-    /// or to a window Claude does not show, uses fable, then 1w, then Auto
-    /// instead of going blank. A 5h row the user hid stays blank like any
-    /// other hidden quota.
+    /// 5h, 1w and fable at all). A rail slot set to 5h while there is no 5h,
+    /// or to a window Claude does not show, uses 1w, then fable, then Auto
+    /// instead of going blank: 1w is the all-model limit, the nearest stand-in
+    /// for the all-model 5h. A slot set to fable or 1w keeps it. A 5h row the
+    /// user hid stays blank like any other hidden quota.
     private func effectiveRailSource(_ source: RailQuotaSource, for target: RailDisplayTarget, now: Date) -> RailQuotaSource {
         guard target.provider == .claude else { return source }
         let contributors = runtimeAccounts.filter { account in
@@ -926,7 +927,7 @@ final class UsageStore: ObservableObject {
                 return source
             }
         }
-        // Claude summaries list 5h, fable, then 1w; the first non-5h row is fable or 1w.
+        // Claude summaries list 5h, 1w, then fable; the first non-5h row is 1w, else fable.
         return summary(for: target, now: now).aggregates
             .first { $0.kind != .fiveHour }
             .map { RailQuotaSource.bucket(quotaID: $0.quotaID) } ?? .automatic

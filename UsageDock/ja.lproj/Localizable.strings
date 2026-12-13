@@ -168,7 +168,6 @@
 "Refresh failed – sign in again" = "更新失敗・再ログインが必要";
 "Refresh failed" = "更新失敗";
 "Rate limited · showing last known usage" = "レート制限中・前回値を表示";
-"Plan: %@ · 5h window" = "プラン: %@ ・ 5h枠あり";
-"Plan: %@ · No 5h window" = "プラン: %@ ・ 5h枠なし";
+"Plan: %@ · 5h window" = "プラン: %@ · 5h枠あり";
+"Plan: %@ · No 5h window" = "プラン: %@ · 5h枠なし";
 "5h window" = "5h枠あり";
-"No 5h window" = "5h枠なし";

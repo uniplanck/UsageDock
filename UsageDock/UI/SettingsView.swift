@@ -1894,7 +1894,7 @@ struct AccountEditor: View {
         return bucket.isEnabled ? label : Text("\(label) (hidden)")
     }
 
-    /// Claude rows match its display: 5h when reported, then fable and 1w (see ClaudeQuotaDisplay).
+    /// Claude rows match its display: 5h when reported, then 1w and fable (see ClaudeQuotaDisplay).
     private var quotaRows: [Binding<UsageBucket>] {
         let rows = Array($account.buckets)
         if account.provider == .antigravity {
@@ -1908,14 +1908,16 @@ struct AccountEditor: View {
     }
 
     /// One line under a fetched Claude account: its plan (reference only) and
-    /// whether the latest response has a 5h window.
+    /// whether the latest response has a 5h window (see ClaudePlanLine).
     private var claudePlanText: Text? {
         guard account.provider == .claude, !account.buckets.isEmpty else { return nil }
         let hasFiveHour = ClaudeQuotaDisplay.hasFiveHour(account.buckets, plan: account.claudePlan)
-        guard let name = account.claudePlan?.displayName, !name.isEmpty else {
-            return hasFiveHour ? Text("5h window") : Text("No 5h window")
+        switch ClaudePlanLine(planName: account.claudePlan?.displayName, hasFiveHour: hasFiveHour) {
+        case .plan(let name, hasFiveHour: true)?: return Text("Plan: \(name) · 5h window")
+        case .plan(let name, hasFiveHour: false)?: return Text("Plan: \(name) · No 5h window")
+        case .fiveHourOnly?: return Text("5h window")
+        case nil: return nil
         }
-        return hasFiveHour ? Text("Plan: \(name) · 5h window") : Text("Plan: \(name) · No 5h window")
     }
 
     private var hasFixedQuotaOrder: Bool {
